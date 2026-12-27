@@ -24,7 +24,6 @@ class GoToPageCard;
 class MarkupToolbar;
 class PasswordDialog;
 class PdfView;
-class TextNoteCard;
 
 // A PDF under the header: its pages, the find and go to page cards over
 // their top right, and the password dialog of a protected file; a file that
@@ -95,7 +94,6 @@ private:
     std::vector<cutefish::base::Subscription> m_subscriptions;
     PdfView* m_view;
     MarkupToolbar* m_markup = nullptr;
-    TextNoteCard* m_textCard;
     FindCard* m_find;
     GoToPageCard* m_goToPage;
     PdfAnnotations m_annotations;
@@ -103,9 +101,6 @@ private:
     double m_headerInset = 0;
     bool m_markupShown = false;
     bool m_clearAnnotationsOnLoad = true;
-    int m_pendingTextPage = -1;
-    cutefish::ui::RectF m_pendingTextRect;
-    uint64_t m_pendingTextId = 0;
     cutefish::ui::Label* m_message;
     cutefish::ui::DialogButton* m_unlock;
     std::unique_ptr<PasswordDialog> m_password;

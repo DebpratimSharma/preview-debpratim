@@ -716,15 +716,110 @@ std::string escapePdfString(const std::string& s)
 {
     std::string out;
     out.reserve(s.size() + 8);
-    for (const char c : s) {
-        if (c == '(' || c == ')' || c == '\\')
+    auto appendOctal = [&](uint8_t byte) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "\\%03o", unsigned(byte));
+        out.append(buf);
+    };
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t c0 = static_cast<uint8_t>(s[i]);
+        uint32_t cp = 0;
+        size_t len = 1;
+        if (c0 < 0x80) {
+            cp = c0;
+        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c0 & 0x1F) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3F);
+            len = 2;
+        } else if ((c0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c0 & 0x0F) << 12) | ((static_cast<uint8_t>(s[i + 1]) & 0x3F) << 6)
+                 | (static_cast<uint8_t>(s[i + 2]) & 0x3F);
+            len = 3;
+        } else if ((c0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = ((c0 & 0x07) << 18) | ((static_cast<uint8_t>(s[i + 1]) & 0x3F) << 12)
+                 | ((static_cast<uint8_t>(s[i + 2]) & 0x3F) << 6)
+                 | (static_cast<uint8_t>(s[i + 3]) & 0x3F);
+            len = 4;
+        }
+        i += len;
+
+        if (cp == '(' || cp == ')' || cp == '\\') {
             out.push_back('\\');
-        if (static_cast<unsigned char>(c) >= 32 && static_cast<unsigned char>(c) < 127)
-            out.push_back(c);
-        else if (c == '\n' || c == '\r' || c == '\t')
+            out.push_back(char(cp));
+        } else if (cp >= 32 && cp < 127) {
+            out.push_back(char(cp));
+        } else if (cp == '\n' || cp == '\r' || cp == '\t') {
             out.push_back(' ');
+        } else if (cp == 0x2022) {
+            appendOctal(0x95); // Bullet in WinAnsiEncoding
+        } else if (cp == 0x20AC) {
+            appendOctal(0x80);
+        } else if (cp == 0x2018) {
+            appendOctal(0x91);
+        } else if (cp == 0x2019) {
+            appendOctal(0x92);
+        } else if (cp == 0x201C) {
+            appendOctal(0x93);
+        } else if (cp == 0x201D) {
+            appendOctal(0x94);
+        } else if (cp == 0x2013) {
+            appendOctal(0x96);
+        } else if (cp == 0x2014) {
+            appendOctal(0x97);
+        } else if (cp >= 0xA0 && cp <= 0xFF) {
+            appendOctal(uint8_t(cp));
+        }
     }
     return out;
+}
+
+std::vector<std::string> wrapPdfLines(const std::string& text, double maxWidth, double fontSize)
+{
+    std::vector<std::string> result;
+    const double avgCharW = std::max(1.0, fontSize * 0.52);
+    const size_t maxChars = maxWidth > 0 ? std::max<size_t>(4, size_t(std::floor(maxWidth / avgCharW))) : 1000;
+
+    auto utf8Count = [](std::string_view sv) {
+        size_t n = 0;
+        for (unsigned char c : sv) {
+            if ((c & 0xC0) != 0x80)
+                ++n;
+        }
+        return n;
+    };
+
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t nl = text.find('\n', start);
+        const std::string para = nl == std::string::npos ? text.substr(start) : text.substr(start, nl - start);
+        if (para.empty() || utf8Count(para) <= maxChars) {
+            result.push_back(para);
+        } else {
+            std::string cur;
+            size_t curChars = 0;
+            size_t pos = 0;
+            while (pos < para.size()) {
+                size_t sp = para.find(' ', pos);
+                std::string word = sp == std::string::npos ? para.substr(pos) : para.substr(pos, sp - pos + 1);
+                const size_t wChars = utf8Count(word);
+                if (!cur.empty() && curChars + wChars > maxChars) {
+                    result.push_back(cur);
+                    cur.clear();
+                    curChars = 0;
+                }
+                cur += word;
+                curChars += wChars;
+                if (sp == std::string::npos)
+                    break;
+                pos = sp + 1;
+            }
+            if (!cur.empty())
+                result.push_back(cur);
+        }
+        if (nl == std::string::npos)
+            break;
+        start = nl + 1;
+    }
+    return result;
 }
 
 std::string fmt(double v)
@@ -744,6 +839,25 @@ std::string fmt(double v)
 std::string fmtColor(ui::Color c)
 {
     return fmt(c.r / 255.0) + " " + fmt(c.g / 255.0) + " " + fmt(c.b / 255.0);
+}
+
+void appendRoundedRectPath(std::ostringstream& cs, double rx, double ry, double rw, double rh, double radius)
+{
+    const double rad = std::min({radius, rw * 0.5, rh * 0.5});
+    const double k = rad * 0.5522847498;
+    cs << fmt(rx + rad) << " " << fmt(ry) << " m\n"
+       << fmt(rx + rw - rad) << " " << fmt(ry) << " l\n"
+       << fmt(rx + rw - rad + k) << " " << fmt(ry) << " " << fmt(rx + rw) << " " << fmt(ry + rad - k) << " "
+       << fmt(rx + rw) << " " << fmt(ry + rad) << " c\n"
+       << fmt(rx + rw) << " " << fmt(ry + rh - rad) << " l\n"
+       << fmt(rx + rw) << " " << fmt(ry + rh - rad + k) << " " << fmt(rx + rw - rad + k) << " " << fmt(ry + rh)
+       << " " << fmt(rx + rw - rad) << " " << fmt(ry + rh) << " c\n"
+       << fmt(rx + rad) << " " << fmt(ry + rh) << " l\n"
+       << fmt(rx + rad - k) << " " << fmt(ry + rh) << " " << fmt(rx) << " " << fmt(ry + rh - rad + k) << " "
+       << fmt(rx) << " " << fmt(ry + rh - rad) << " c\n"
+       << fmt(rx) << " " << fmt(ry + rad) << " l\n"
+       << fmt(rx) << " " << fmt(ry + rad - k) << " " << fmt(rx + rad - k) << " " << fmt(ry) << " " << fmt(rx + rad)
+       << " " << fmt(ry) << " c\n";
 }
 
 } // namespace
@@ -802,8 +916,10 @@ bool PdfWriter::saveBytes(const std::string& bytes, const std::string& destPath,
         return num;
     };
 
-    // Shared standard Helvetica font & alpha ExtGStates.
+    // Shared standard Helvetica fonts & alpha ExtGStates.
     const int helvFontObj = addObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    const int helvBoldFontObj =
+        addObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
     std::map<int, int> alphaGsObjs;
     auto getAlphaGs = [&](int alphaByte) -> int {
         auto it = alphaGsObjs.find(alphaByte);
@@ -842,6 +958,7 @@ bool PdfWriter::saveBytes(const std::string& bytes, const std::string& destPath,
         std::map<std::string, int> xobjects;
         std::map<std::string, int> gsMap;
         bool usesFont = false;
+        bool usesBoldFont = false;
         int sigCounter = 1;
 
         for (const PdfAnnotation* ann : pageAnns) {
@@ -899,7 +1016,7 @@ bool PdfWriter::saveBytes(const std::string& bytes, const std::string& destPath,
                                 gsMap[gsName] = gsObj;
                                 cs << "/" << gsName << " gs\n";
                             }
-                            cs << fmtColor(item.color) << " RG\n";
+                            cs << fmtColor(item.color) << " RG " << fmtColor(item.color) << " rg\n";
                             cs << fmt(item.strokeWidth) << " w 1 J 1 j\n";
                             if (item.kind == ShapeAnnotation::Kind::Rectangle) {
                                 const ui::PointF p1 = xf.toPdf(item.start);
@@ -907,52 +1024,157 @@ bool PdfWriter::saveBytes(const std::string& bytes, const std::string& destPath,
                                 const double rx = std::min(p1.x, p2.x);
                                 const double ry = std::min(p1.y, p2.y);
                                 cs << fmt(rx) << " " << fmt(ry) << " " << fmt(std::abs(p2.x - p1.x)) << " "
-                                   << fmt(std::abs(p2.y - p1.y)) << " re S\n";
+                                   << fmt(std::abs(p2.y - p1.y)) << (item.filled ? " re f\n" : " re S\n");
+                            } else if (item.kind == ShapeAnnotation::Kind::Ellipse) {
+                                const ui::PointF p1 = xf.toPdf(item.start);
+                                const ui::PointF p2 = xf.toPdf(item.end);
+                                const double cx = (p1.x + p2.x) * 0.5;
+                                const double cy = (p1.y + p2.y) * 0.5;
+                                const double rx = std::abs(p2.x - p1.x) * 0.5;
+                                const double ry = std::abs(p2.y - p1.y) * 0.5;
+                                constexpr double kKappa = 0.5522847498;
+                                const double kx = rx * kKappa;
+                                const double ky = ry * kKappa;
+                                cs << fmt(cx + rx) << " " << fmt(cy) << " m\n"
+                                   << fmt(cx + rx) << " " << fmt(cy + ky) << " " << fmt(cx + kx) << " "
+                                   << fmt(cy + ry) << " " << fmt(cx) << " " << fmt(cy + ry) << " c\n"
+                                   << fmt(cx - kx) << " " << fmt(cy + ry) << " " << fmt(cx - rx) << " "
+                                   << fmt(cy + ky) << " " << fmt(cx - rx) << " " << fmt(cy) << " c\n"
+                                   << fmt(cx - rx) << " " << fmt(cy - ky) << " " << fmt(cx - kx) << " "
+                                   << fmt(cy - ry) << " " << fmt(cx) << " " << fmt(cy - ry) << " c\n"
+                                   << fmt(cx + kx) << " " << fmt(cy - ry) << " " << fmt(cx + rx) << " "
+                                   << fmt(cy - ky) << " " << fmt(cx + rx) << " " << fmt(cy) << " c\n"
+                                   << (item.filled ? "f\n" : "S\n");
+                            } else if (item.kind == ShapeAnnotation::Kind::Triangle) {
+                                const double minX = std::min(item.start.x, item.end.x);
+                                const double maxX = std::max(item.start.x, item.end.x);
+                                const double minY = std::min(item.start.y, item.end.y);
+                                const double maxY = std::max(item.start.y, item.end.y);
+                                const ui::PointF v0 = xf.toPdf({(minX + maxX) * 0.5, minY});
+                                const ui::PointF v1 = xf.toPdf({maxX, maxY});
+                                const ui::PointF v2 = xf.toPdf({minX, maxY});
+                                cs << fmt(v0.x) << " " << fmt(v0.y) << " m " << fmt(v1.x) << " " << fmt(v1.y) << " l "
+                                   << fmt(v2.x) << " " << fmt(v2.y) << " l h " << (item.filled ? "f\n" : "S\n");
                             } else {
                                 const ui::PointF a = xf.toPdf(item.start);
                                 const ui::PointF b = xf.toPdf(item.end);
-                                cs << fmt(a.x) << " " << fmt(a.y) << " m " << fmt(b.x) << " " << fmt(b.y) << " l S\n";
                                 const double dx = b.x - a.x;
                                 const double dy = b.y - a.y;
                                 const double len = std::hypot(dx, dy);
-                                if (len > 1.0) {
+                                if (item.filled && len > 1.0) {
                                     const double ux = dx / len;
                                     const double uy = dy / len;
                                     const double head = std::max(8.0, item.strokeWidth * 3.5);
                                     const double wing = head * 0.5;
+                                    const ui::PointF shaftEnd {len > head ? b.x - ux * head * 0.85 : a.x,
+                                                               len > head ? b.y - uy * head * 0.85 : a.y};
+                                    cs << fmt(a.x) << " " << fmt(a.y) << " m " << fmt(shaftEnd.x) << " "
+                                       << fmt(shaftEnd.y) << " l S\n";
                                     const ui::PointF h1 {b.x - ux * head - uy * wing, b.y - uy * head + ux * wing};
                                     const ui::PointF h2 {b.x - ux * head + uy * wing, b.y - uy * head - ux * wing};
                                     cs << fmt(b.x) << " " << fmt(b.y) << " m " << fmt(h1.x) << " " << fmt(h1.y)
-                                       << " l " << fmt(b.x) << " " << fmt(b.y) << " m " << fmt(h2.x) << " "
-                                       << fmt(h2.y) << " l S\n";
+                                       << " l " << fmt(h2.x) << " " << fmt(h2.y) << " l h f\n";
+                                } else {
+                                    cs << fmt(a.x) << " " << fmt(a.y) << " m " << fmt(b.x) << " " << fmt(b.y)
+                                       << " l S\n";
+                                    if (len > 1.0) {
+                                        const double ux = dx / len;
+                                        const double uy = dy / len;
+                                        const double head = std::max(8.0, item.strokeWidth * 3.5);
+                                        const double wing = head * 0.5;
+                                        const ui::PointF h1 {b.x - ux * head - uy * wing, b.y - uy * head + ux * wing};
+                                        const ui::PointF h2 {b.x - ux * head + uy * wing, b.y - uy * head - ux * wing};
+                                        cs << fmt(b.x) << " " << fmt(b.y) << " m " << fmt(h1.x) << " " << fmt(h1.y)
+                                           << " l " << fmt(b.x) << " " << fmt(b.y) << " m " << fmt(h2.x) << " "
+                                           << fmt(h2.y) << " l S\n";
+                                    }
                                 }
                             }
                             cs << "Q\n";
                         } else if constexpr (std::is_same_v<T, TextAnnotation>) {
                             if (item.text.empty())
                                 return;
-                            usesFont = true;
+                            if (item.bold)
+                                usesBoldFont = true;
+                            else
+                                usesFont = true;
+
+                            const ui::Color effectiveBorder = item.borderColor.a > 0
+                                    ? item.borderColor
+                                    : (item.backgroundStyle == TextAnnotation::BackgroundStyle::Bordered
+                                               ? item.color
+                                               : ui::Color {0, 0, 0, 0});
+                            if (item.backgroundStyle != TextAnnotation::BackgroundStyle::None
+                                || effectiveBorder.a > 0) {
+                                const ui::PointF p1 = xf.toPdf({item.rect.x, item.rect.y});
+                                const ui::PointF p2 = xf.toPdf({item.rect.right(), item.rect.bottom()});
+                                const double rx = std::min(p1.x, p2.x);
+                                const double ry = std::min(p1.y, p2.y);
+                                const double rw = std::abs(p2.x - p1.x);
+                                const double rh = std::abs(p2.y - p1.y);
+                                const bool rounded = item.backgroundStyle == TextAnnotation::BackgroundStyle::Rounded;
+                                cs << "q\n";
+                                if (item.backgroundStyle != TextAnnotation::BackgroundStyle::None
+                                    && item.backgroundColor.a > 0) {
+                                    if (item.backgroundColor.a < 255) {
+                                        const int gsObj = getAlphaGs(item.backgroundColor.a);
+                                        const std::string gsName = "GS" + std::to_string(item.backgroundColor.a);
+                                        gsMap[gsName] = gsObj;
+                                        cs << "/" << gsName << " gs\n";
+                                    }
+                                    cs << fmtColor(item.backgroundColor) << " rg\n";
+                                    if (rounded) {
+                                        appendRoundedRectPath(cs, rx, ry, rw, rh, 6.0);
+                                        cs << "f\n";
+                                    } else {
+                                        cs << fmt(rx) << " " << fmt(ry) << " " << fmt(rw) << " " << fmt(rh)
+                                           << " re f\n";
+                                    }
+                                }
+                                if (effectiveBorder.a > 0) {
+                                    if (effectiveBorder.a < 255) {
+                                        const int gsObj = getAlphaGs(effectiveBorder.a);
+                                        const std::string gsName = "GS" + std::to_string(effectiveBorder.a);
+                                        gsMap[gsName] = gsObj;
+                                        cs << "/" << gsName << " gs\n";
+                                    }
+                                    cs << fmtColor(effectiveBorder) << " RG 1.5 w\n";
+                                    if (rounded) {
+                                        appendRoundedRectPath(cs, rx, ry, rw, rh, 6.0);
+                                        cs << "S\n";
+                                    } else {
+                                        cs << fmt(rx) << " " << fmt(ry) << " " << fmt(rw) << " " << fmt(rh)
+                                           << " re S\n";
+                                    }
+                                }
+                                cs << "Q\n";
+                            }
+
                             cs << "q\n";
+                            if (item.color.a < 255) {
+                                const int gsObj = getAlphaGs(item.color.a);
+                                const std::string gsName = "GS" + std::to_string(item.color.a);
+                                gsMap[gsName] = gsObj;
+                                cs << "/" << gsName << " gs\n";
+                            }
                             cs << fmtColor(item.color) << " rg\n";
-                            const ui::PointF p0 = xf.toPdf({item.rect.x + 4, item.rect.y + item.fontSize + 2});
-                            const ui::PointF px = xf.toPdf({item.rect.x + 5, item.rect.y + item.fontSize + 2});
-                            const ui::PointF py = xf.toPdf({item.rect.x + 4, item.rect.y + item.fontSize + 1});
+                            const ui::PointF p0 = xf.toPdf({item.rect.x + 4, item.rect.y + item.fontSize + 4});
+                            const ui::PointF px = xf.toPdf({item.rect.x + 5, item.rect.y + item.fontSize + 4});
+                            const ui::PointF py = xf.toPdf({item.rect.x + 4, item.rect.y + item.fontSize + 3});
                             const double ax = px.x - p0.x;
                             const double ay = px.y - p0.y;
                             const double bx = py.x - p0.x;
                             const double by = py.y - p0.y;
-                            cs << "BT\n/FHelv " << fmt(item.fontSize) << " Tf\n";
+                            cs << "BT\n" << (item.bold ? "/FHelvB " : "/FHelv ") << fmt(item.fontSize) << " Tf\n";
                             cs << fmt(ax) << " " << fmt(ay) << " " << fmt(bx) << " " << fmt(by) << " " << fmt(p0.x)
                                << " " << fmt(p0.y) << " Tm\n";
                             cs << fmt(item.fontSize * 1.25) << " TL\n";
-                            std::istringstream lines(item.text);
-                            std::string line;
-                            bool firstLine = true;
-                            while (std::getline(lines, line)) {
-                                if (!firstLine)
+                            const auto wrapped = wrapPdfLines(item.text, std::max(10.0, item.rect.width - 8.0),
+                                                              item.fontSize);
+                            for (size_t li = 0; li < wrapped.size(); ++li) {
+                                if (li > 0)
                                     cs << "T*\n";
-                                firstLine = false;
-                                cs << "(" << escapePdfString(line) << ") Tj\n";
+                                cs << "(" << escapePdfString(wrapped[li]) << ") Tj\n";
                             }
                             cs << "ET\nQ\n";
                         } else if constexpr (std::is_same_v<T, SignatureAnnotation>) {
@@ -1077,8 +1299,12 @@ bool PdfWriter::saveBytes(const std::string& bytes, const std::string& destPath,
 
         mergeSubDict("ExtGState", gsMap);
         mergeSubDict("XObject", xobjects);
+        std::map<std::string, int> fontAdditions;
         if (usesFont)
-            mergeSubDict("Font", {{"FHelv", helvFontObj}});
+            fontAdditions["FHelv"] = helvFontObj;
+        if (usesBoldFont)
+            fontAdditions["FHelvB"] = helvBoldFontObj;
+        mergeSubDict("Font", fontAdditions);
 
         std::ostringstream resOut;
         resOut << "<< ";

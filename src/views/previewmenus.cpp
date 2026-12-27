@@ -4,6 +4,7 @@
 #include "previewwindow.h"
 #include "application.h"
 #include "imagepage.h"
+#include "markuptoolbar.h"
 #include "pdfannotations.h"
 #include "pdfpage.h"
 #include "pdfview.h"
@@ -185,7 +186,17 @@ void PreviewWindow::buildMainMenu()
     const size_t toolEraser = annotate->addItem(tr("Eraser"), [this] { setAnnotationTool(int(AnnotationTool::Eraser)); });
     const size_t toolText = annotate->addItem(tr("Text"), [this] { setAnnotationTool(int(AnnotationTool::Text)); });
     const size_t toolRect = annotate->addItem(tr("Rectangle"), [this] { setAnnotationTool(int(AnnotationTool::Rectangle)); });
+    const size_t toolEllipse = annotate->addItem(tr("Ellipse"), [this] { setAnnotationTool(int(AnnotationTool::Ellipse)); });
+    const size_t toolTriangle = annotate->addItem(tr("Triangle"), [this] { setAnnotationTool(int(AnnotationTool::Triangle)); });
     const size_t toolArrow = annotate->addItem(tr("Arrow"), [this] { setAnnotationTool(int(AnnotationTool::Arrow)); });
+    annotate->addSeparator();
+    const size_t shapeFillRow = annotate->addItem(tr("Solid Fill Shapes"), [this, pdf] {
+        if (pdf()) {
+            const bool next = !m_root->pdf->view()->shapeFilled();
+            m_root->pdf->view()->setShapeFilled(next);
+            m_root->pdf->markupToolbar()->setShapeFilled(next);
+        }
+    });
     annotate->addSeparator();
     ui::Menu* signatureMenu = annotate->addSubmenu(tr("Signature"));
     signatureMenu->onAboutToShow = [this, signatureMenu] {
@@ -205,7 +216,7 @@ void PreviewWindow::buildMainMenu()
         }
     };
     annotate->onAboutToShow = [this, annotate, pdf, toolSelect, toolDraw, toolHighlight, toolEraser, toolText, toolRect,
-                               toolArrow] {
+                               toolEllipse, toolTriangle, toolArrow, shapeFillRow] {
         const AnnotationTool cur = pdf() ? m_root->pdf->view()->tool() : AnnotationTool::Select;
         annotate->setItemChecked(toolSelect, cur == AnnotationTool::Select);
         annotate->setItemChecked(toolDraw, cur == AnnotationTool::Draw);
@@ -213,7 +224,10 @@ void PreviewWindow::buildMainMenu()
         annotate->setItemChecked(toolEraser, cur == AnnotationTool::Eraser);
         annotate->setItemChecked(toolText, cur == AnnotationTool::Text);
         annotate->setItemChecked(toolRect, cur == AnnotationTool::Rectangle);
+        annotate->setItemChecked(toolEllipse, cur == AnnotationTool::Ellipse);
+        annotate->setItemChecked(toolTriangle, cur == AnnotationTool::Triangle);
         annotate->setItemChecked(toolArrow, cur == AnnotationTool::Arrow);
+        annotate->setItemChecked(shapeFillRow, pdf() && m_root->pdf->view()->shapeFilled());
     };
     tools->onAboutToShow = [this, tools, pdf, rotateLeft, rotateRight, inspectorRow, annotateRow] {
         tools->setItemEnabled(rotateLeft, canRotate());

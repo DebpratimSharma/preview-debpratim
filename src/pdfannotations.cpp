@@ -4,8 +4,11 @@
 #include "pdfannotations.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 using namespace cutefish;
 
@@ -52,7 +55,221 @@ bool segmentHitsRect(ui::PointF a, ui::PointF b, const ui::RectF& rect, double t
            || segmentsIntersect(a, b, br, bl, 0) || segmentsIntersect(a, b, bl, tl, 0);
 }
 
+bool pointInTriangle(ui::PointF p, ui::PointF a, ui::PointF b, ui::PointF c)
+{
+    auto sign = [](ui::PointF p1, ui::PointF p2, ui::PointF p3) {
+        return (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
+    };
+    const double d1 = sign(p, a, b);
+    const double d2 = sign(p, b, c);
+    const double d3 = sign(p, c, a);
+    const bool hasNeg = (d1 < 0) || (d2 < 0) || (d3 < 0);
+    const bool hasPos = (d1 > 0) || (d2 > 0) || (d3 > 0);
+    return !(hasNeg && hasPos);
+}
+
+std::string toLowerRoman(int number)
+{
+    if (number <= 0)
+        return "i";
+    static constexpr std::array<std::pair<int, const char*>, 13> numerals = {{
+            {1000, "m"}, {900, "cm"}, {500, "d"}, {400, "cd"}, {100, "c"}, {90, "xc"}, {50, "l"},
+            {40, "xl"},  {10, "x"},   {9, "ix"},  {5, "v"},    {4, "iv"},  {1, "i"},
+    }};
+    int n = std::min(number, 3999);
+    std::string out;
+    for (const auto& [val, sym] : numerals) {
+        while (n >= val) {
+            out += sym;
+            n -= val;
+        }
+    }
+    return out;
+}
+
+int parseLowerRoman(std::string_view sv)
+{
+    if (sv.empty())
+        return 0;
+    auto val = [](char c) -> int {
+        switch (c) {
+        case 'i': return 1;
+        case 'v': return 5;
+        case 'x': return 10;
+        case 'l': return 50;
+        case 'c': return 100;
+        case 'd': return 500;
+        case 'm': return 1000;
+        default: return 0;
+        }
+    };
+    int total = 0;
+    for (size_t i = 0; i < sv.size(); ++i) {
+        const int v = val(sv[i]);
+        if (v == 0)
+            return 0;
+        const int next = (i + 1 < sv.size()) ? val(sv[i + 1]) : 0;
+        if (next == 0 && i + 1 < sv.size())
+            return 0;
+        total += (v < next) ? -v : v;
+    }
+    if (total <= 0 || toLowerRoman(total) != sv)
+        return 0;
+    return total;
+}
+
+std::string toLowerAlpha(int number)
+{
+    if (number <= 0)
+        return "a";
+    std::string out;
+    int n = number;
+    while (n > 0) {
+        --n;
+        out.push_back(char('a' + (n % 26)));
+        n /= 26;
+    }
+    std::reverse(out.begin(), out.end());
+    return out;
+}
+
+int parseLowerAlpha(std::string_view sv)
+{
+    if (sv.empty() || sv.size() > 3)
+        return 0;
+    int total = 0;
+    for (char c : sv) {
+        if (c < 'a' || c > 'z')
+            return 0;
+        total = total * 26 + (c - 'a' + 1);
+    }
+    return total;
+}
+
 } // namespace
+
+std::string formatListPrefix(TextAnnotation::ListStyle style, int index)
+{
+    const int n = std::max(1, index);
+    switch (style) {
+    case TextAnnotation::ListStyle::None:
+        return {};
+    case TextAnnotation::ListStyle::Bullet:
+        return "\xE2\x80\xA2 ";
+    case TextAnnotation::ListStyle::Decimal:
+        return std::to_string(n) + ". ";
+    case TextAnnotation::ListStyle::LowerAlpha:
+        return toLowerAlpha(n) + ". ";
+    case TextAnnotation::ListStyle::LowerRoman:
+        return toLowerRoman(n) + ". ";
+    }
+    return {};
+}
+
+std::string_view matchListPrefix(std::string_view line, TextAnnotation::ListStyle preferredStyle,
+                                 TextAnnotation::ListStyle* outStyle, int* outIndex)
+{
+    constexpr std::string_view kBullet = "\xE2\x80\xA2 ";
+    if (line.size() >= kBullet.size() && line.compare(0, kBullet.size(), kBullet) == 0) {
+        if (outStyle)
+            *outStyle = TextAnnotation::ListStyle::Bullet;
+        if (outIndex)
+            *outIndex = 1;
+        return line.substr(0, kBullet.size());
+    }
+    if (line.size() >= 2 && (line.compare(0, 2, "- ") == 0 || line.compare(0, 2, "* ") == 0)) {
+        if (outStyle)
+            *outStyle = TextAnnotation::ListStyle::Bullet;
+        if (outIndex)
+            *outIndex = 1;
+        return line.substr(0, 2);
+    }
+    const size_t dot = line.find(". ");
+    if (dot != std::string_view::npos && dot > 0 && dot <= 8) {
+        const std::string_view token = line.substr(0, dot);
+        const bool allDigits = std::all_of(token.begin(), token.end(),
+                                           [](unsigned char c) { return std::isdigit(c) != 0; });
+        if (allDigits) {
+            try {
+                const int val = std::stoi(std::string(token));
+                if (val > 0) {
+                    if (outStyle)
+                        *outStyle = TextAnnotation::ListStyle::Decimal;
+                    if (outIndex)
+                        *outIndex = val;
+                    return line.substr(0, dot + 2);
+                }
+            } catch (...) {
+            }
+        }
+        const int roman = parseLowerRoman(token);
+        const int alpha = parseLowerAlpha(token);
+        if (preferredStyle == TextAnnotation::ListStyle::LowerRoman && roman > 0) {
+            if (outStyle)
+                *outStyle = TextAnnotation::ListStyle::LowerRoman;
+            if (outIndex)
+                *outIndex = roman;
+            return line.substr(0, dot + 2);
+        }
+        if (preferredStyle == TextAnnotation::ListStyle::LowerAlpha && alpha > 0) {
+            if (outStyle)
+                *outStyle = TextAnnotation::ListStyle::LowerAlpha;
+            if (outIndex)
+                *outIndex = alpha;
+            return line.substr(0, dot + 2);
+        }
+        // Heuristic when no preferred style is set: "i. " or multi-letter roman ("ii. ", "iv. ") -> Roman; single other letter -> Alpha.
+        if (roman > 0 && (token == "i" || token.size() > 1)) {
+            if (outStyle)
+                *outStyle = TextAnnotation::ListStyle::LowerRoman;
+            if (outIndex)
+                *outIndex = roman;
+            return line.substr(0, dot + 2);
+        }
+        if (alpha > 0) {
+            if (outStyle)
+                *outStyle = TextAnnotation::ListStyle::LowerAlpha;
+            if (outIndex)
+                *outIndex = alpha;
+            return line.substr(0, dot + 2);
+        }
+    }
+    if (outStyle)
+        *outStyle = TextAnnotation::ListStyle::None;
+    if (outIndex)
+        *outIndex = 0;
+    return {};
+}
+
+std::string applyListStyleToText(const std::string& text, TextAnnotation::ListStyle style)
+{
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t nl = text.find('\n', start);
+        if (nl == std::string::npos) {
+            lines.push_back(text.substr(start));
+            break;
+        }
+        lines.push_back(text.substr(start, nl - start));
+        start = nl + 1;
+    }
+
+    std::string out;
+    int itemIndex = 1;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i > 0)
+            out.push_back('\n');
+        const std::string_view pfx = matchListPrefix(lines[i], style);
+        const std::string content = lines[i].substr(pfx.size());
+        if (style == TextAnnotation::ListStyle::None) {
+            out.append(content);
+        } else if (lines.size() == 1 || !content.empty() || !pfx.empty()) {
+            out.append(formatListPrefix(style, itemIndex++)).append(content);
+        }
+    }
+    return out;
+}
 
 ui::RectF PdfAnnotation::bounds() const
 {
@@ -137,6 +354,35 @@ bool PdfAnnotation::intersectsSegment(ui::PointF a, ui::PointF b, double toleran
                         return segmentsIntersect(a, b, item.start, item.end, tol);
                     const ui::RectF rect {std::min(item.start.x, item.end.x), std::min(item.start.y, item.end.y),
                                           std::abs(item.end.x - item.start.x), std::abs(item.end.y - item.start.y)};
+                    if (item.kind == ShapeAnnotation::Kind::Ellipse) {
+                        const double rx = std::max(0.5, rect.width * 0.5);
+                        const double ry = std::max(0.5, rect.height * 0.5);
+                        const double cx = rect.x + rx;
+                        const double cy = rect.y + ry;
+                        const double minR = std::min(rx, ry);
+                        const double normTol = tol / minR;
+                        constexpr int kSamples = 16;
+                        for (int s = 0; s <= kSamples; ++s) {
+                            const double t = double(s) / kSamples;
+                            const double px = a.x + (b.x - a.x) * t;
+                            const double py = a.y + (b.y - a.y) * t;
+                            const double d = std::hypot((px - cx) / rx, (py - cy) / ry);
+                            if (item.filled ? d <= 1.0 + normTol : std::abs(d - 1.0) <= normTol)
+                                return true;
+                        }
+                        return false;
+                    }
+                    if (item.kind == ShapeAnnotation::Kind::Triangle) {
+                        const ui::PointF v0 {(rect.x + rect.right()) * 0.5, rect.y};
+                        const ui::PointF v1 {rect.right(), rect.bottom()};
+                        const ui::PointF v2 {rect.x, rect.bottom()};
+                        if (item.filled && (pointInTriangle(a, v0, v1, v2) || pointInTriangle(b, v0, v1, v2)))
+                            return true;
+                        return segmentsIntersect(a, b, v0, v1, tol) || segmentsIntersect(a, b, v1, v2, tol)
+                               || segmentsIntersect(a, b, v2, v0, tol);
+                    }
+                    if (item.filled)
+                        return segmentHitsRect(a, b, rect, tolerance);
                     const ui::PointF tl {rect.x, rect.y};
                     const ui::PointF tr {rect.right(), rect.y};
                     const ui::PointF br {rect.right(), rect.bottom()};
@@ -314,6 +560,21 @@ bool PdfAnnotations::updateText(uint64_t id, const std::string& text)
     return true;
 }
 
+bool PdfAnnotations::updatePayload(uint64_t id, AnnotationPayload after)
+{
+    PdfAnnotation* item = find(id);
+    if (!item)
+        return false;
+    Command cmd;
+    cmd.type = Command::Type::EditPayload;
+    cmd.item.id = id;
+    cmd.payloadBefore = item->payload;
+    cmd.payloadAfter = after;
+    item->payload = std::move(after);
+    pushCommand(std::move(cmd));
+    return true;
+}
+
 void PdfAnnotations::setBoundsDirect(uint64_t id, const ui::RectF& rect)
 {
     if (PdfAnnotation* item = find(id)) {
@@ -446,6 +707,10 @@ void PdfAnnotations::apply(const Command& cmd, bool undo)
             if (auto* note = std::get_if<TextAnnotation>(&item->payload))
                 note->text = undo ? cmd.textBefore : cmd.textAfter;
         }
+        break;
+    case Command::Type::EditPayload:
+        if (PdfAnnotation* item = find(cmd.item.id))
+            item->payload = undo ? cmd.payloadBefore : cmd.payloadAfter;
         break;
     case Command::Type::Batch:
         if (undo) {

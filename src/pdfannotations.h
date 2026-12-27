@@ -22,6 +22,8 @@ enum class AnnotationTool {
     Eraser,
     Text,
     Rectangle,
+    Ellipse,
+    Triangle,
     Arrow,
 };
 
@@ -40,16 +42,43 @@ struct HighlightAnnotation
 
 struct TextAnnotation
 {
+    enum class BackgroundStyle {
+        None,
+        Solid,
+        Rounded,
+        Bordered,
+    };
+
+    enum class ListStyle {
+        None,
+        Bullet,
+        Decimal,
+        LowerAlpha,
+        LowerRoman,
+    };
+
     cutefish::ui::RectF rect;
     std::string text;
     cutefish::ui::Color color {28, 28, 30, 255};
     double fontSize = 14.0;
+    bool bold = false;
+    BackgroundStyle backgroundStyle = BackgroundStyle::None;
+    cutefish::ui::Color backgroundColor {255, 255, 255, 255};
+    cutefish::ui::Color borderColor {0, 0, 0, 0};
+    ListStyle listStyle = ListStyle::None;
 };
+
+std::string formatListPrefix(TextAnnotation::ListStyle style, int index);
+std::string_view matchListPrefix(std::string_view line, TextAnnotation::ListStyle preferredStyle,
+                                 TextAnnotation::ListStyle* outStyle = nullptr, int* outIndex = nullptr);
+std::string applyListStyleToText(const std::string& text, TextAnnotation::ListStyle style);
 
 struct ShapeAnnotation
 {
     enum class Kind {
         Rectangle,
+        Ellipse,
+        Triangle,
         Arrow,
     };
     Kind kind = Kind::Rectangle;
@@ -57,6 +86,7 @@ struct ShapeAnnotation
     cutefish::ui::PointF end;
     cutefish::ui::Color color {255, 59, 48, 255};
     double strokeWidth = 2.5;
+    bool filled = false;
 };
 
 struct SignatureAnnotation
@@ -100,6 +130,7 @@ public:
 
     bool updateBounds(uint64_t id, const cutefish::ui::RectF& before, const cutefish::ui::RectF& after);
     bool updateText(uint64_t id, const std::string& text);
+    bool updatePayload(uint64_t id, AnnotationPayload after);
     void setBoundsDirect(uint64_t id, const cutefish::ui::RectF& rect);
 
     const PdfAnnotation* find(uint64_t id) const;
@@ -130,6 +161,7 @@ private:
             Remove,
             MoveResize,
             EditText,
+            EditPayload,
             Batch,
         };
         Type type = Type::Add;
@@ -139,6 +171,8 @@ private:
         cutefish::ui::RectF rectAfter;
         std::string textBefore;
         std::string textAfter;
+        AnnotationPayload payloadBefore;
+        AnnotationPayload payloadAfter;
         std::vector<Command> children;
     };
 

@@ -106,6 +106,31 @@ public:
     cutefish::ui::Color strokeColor() const { return m_strokeColor; }
     void setStrokeWidth(double width);
     double strokeWidth() const { return m_strokeWidth; }
+    void setShapeFilled(bool filled);
+    bool shapeFilled() const { return m_shapeFilled; }
+    void setFontSize(double size);
+    double fontSize() const { return m_fontSize; }
+    void setTextBold(bool bold);
+    bool textBold() const { return m_textBold; }
+    void setTextBackgroundStyle(TextAnnotation::BackgroundStyle style);
+    TextAnnotation::BackgroundStyle textBackgroundStyle() const { return m_textBackgroundStyle; }
+    void setTextBackgroundColor(cutefish::ui::Color color);
+    cutefish::ui::Color textBackgroundColor() const { return m_textBackgroundColor; }
+    void setTextBorderColor(cutefish::ui::Color color);
+    cutefish::ui::Color textBorderColor() const { return m_textBorderColor; }
+    void setListStyle(TextAnnotation::ListStyle style);
+    TextAnnotation::ListStyle listStyle() const { return m_listStyle; }
+    void setBulletMode(bool enabled);
+    bool bulletMode() const { return m_listStyle == TextAnnotation::ListStyle::Bullet; }
+    void toggleBulletList();
+
+    bool isEditingText() const;
+    void startTextEdit(int page, const cutefish::ui::RectF& pageRect, uint64_t existingId = 0);
+    void commitTextEdit();
+    void cancelTextEdit();
+    void focusTextEditor();
+    std::string liveText() const;
+
     uint64_t selectedAnnotation() const { return m_selectedAnnotation; }
     void selectAnnotation(uint64_t id);
     void deleteSelectedAnnotation();
@@ -126,7 +151,7 @@ public:
     std::function<void(const std::string& uri)> onOpenUri;
     std::function<void()> onToolChanged;
     std::function<void()> onSelectedAnnotationChanged;
-    std::function<void(int page, cutefish::ui::RectF pageRect, uint64_t existingId)> onTextAnnotationRequested;
+    std::function<void()> onMarkupStyleChanged;
 
 protected:
     void layout() override;
@@ -235,5 +260,12 @@ private:
     AnnotationTool m_tool = AnnotationTool::Select;
     cutefish::ui::Color m_strokeColor {255, 59, 48, 255};
     double m_strokeWidth = 3.0;
+    bool m_shapeFilled = false;
+    double m_fontSize = 14.0;
+    bool m_textBold = false;
+    TextAnnotation::BackgroundStyle m_textBackgroundStyle = TextAnnotation::BackgroundStyle::None;
+    cutefish::ui::Color m_textBackgroundColor {255, 255, 255, 255};
+    cutefish::ui::Color m_textBorderColor {0, 0, 0, 0};
+    TextAnnotation::ListStyle m_listStyle = TextAnnotation::ListStyle::None;
     uint64_t m_selectedAnnotation = 0;
 };

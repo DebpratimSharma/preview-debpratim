@@ -25,55 +25,11 @@ using ui::rounding::centeredStart;
 
 static constexpr double kCardInset = 12;
 
-class TextNoteCard : public FloatingCard
-{
-public:
-    static constexpr double implicitWidth = 280;
-    static constexpr double implicitHeight = 40;
-
-    TextNoteCard()
-    {
-        m_field = addChild<CardField>();
-        m_field->setPlaceholder(tr("Add text annotation…"));
-        m_field->onReturn = [this](bool) {
-            if (onCommit)
-                onCommit(m_field->text());
-        };
-        m_field->onEscape = [this] {
-            if (onCancel)
-                onCancel();
-        };
-    }
-
-    void open(const std::string& initialText)
-    {
-        m_field->setText(initialText);
-        setVisible(true);
-        m_field->setFocus();
-    }
-
-    std::function<void(const std::string&)> onCommit;
-    std::function<void()> onCancel;
-
-protected:
-    void layout() override
-    {
-        const ui::RectF rect = localRect();
-        m_field->setGeometry({padding, padding, std::max(0.0, rect.width - padding * 2),
-                              std::max(0.0, rect.height - padding * 2)});
-    }
-
-private:
-    CardField* m_field;
-};
-
 PdfPage::PdfPage()
 {
     m_view = addChild<PdfView>();
     m_view->setBottomCornerRadius(ui::Theme::current().windowRadius);
     m_view->setAnnotations(&m_annotations);
-    m_textCard = addChild<TextNoteCard>();
-    m_textCard->setVisible(false);
     m_find = addChild<FindCard>();
     m_goToPage = addChild<GoToPageCard>();
     m_message = addChild<ui::Label>();
@@ -93,47 +49,6 @@ PdfPage::PdfPage()
         if (onAnnotationsChanged)
             onAnnotationsChanged();
     });
-
-    m_view->onTextAnnotationRequested = [this](int page, ui::RectF pageRect, uint64_t existingId) {
-        m_pendingTextPage = page;
-        m_pendingTextRect = pageRect;
-        m_pendingTextId = existingId;
-        std::string initial;
-        if (existingId != 0) {
-            if (const PdfAnnotation* ann = m_annotations.find(existingId)) {
-                if (const auto* note = std::get_if<TextAnnotation>(&ann->payload))
-                    initial = note->text;
-            }
-        }
-        m_textCard->open(initial);
-        requestLayout();
-    };
-    m_textCard->onCommit = [this](const std::string& text) {
-        m_textCard->setVisible(false);
-        if (m_pendingTextId != 0) {
-            if (text.empty())
-                m_annotations.remove(m_pendingTextId);
-            else
-                m_annotations.updateText(m_pendingTextId, text);
-        } else if (!text.empty() && m_pendingTextPage >= 0) {
-            TextAnnotation note;
-            note.rect = m_pendingTextRect;
-            note.text = text;
-            note.color = m_view->strokeColor();
-            const uint64_t id = m_annotations.add(m_pendingTextPage, std::move(note));
-            m_view->setTool(AnnotationTool::Select);
-            m_view->selectAnnotation(id);
-        }
-        m_pendingTextPage = -1;
-        m_pendingTextId = 0;
-        requestLayout();
-    };
-    m_textCard->onCancel = [this] {
-        m_textCard->setVisible(false);
-        m_pendingTextPage = -1;
-        m_pendingTextId = 0;
-        requestLayout();
-    };
 
     m_find->onEdited = [this] {
         if (!m_document)
@@ -168,7 +83,6 @@ void PdfPage::load(const std::string& path)
     m_baseBytes.clear();
     m_view->setDocument(nullptr);
     m_annotations.clear();
-    m_textCard->setVisible(false);
     m_subscriptions.clear();
     m_password.reset();
     if (m_document && onDocumentReplaced)
@@ -214,6 +128,17 @@ void PdfPage::setMarkupToolbar(MarkupToolbar* toolbar)
     };
     m_markup->onColorSelected = [this](ui::Color c) { m_view->setStrokeColor(c); };
     m_markup->onStrokeWidthSelected = [this](double w) { m_view->setStrokeWidth(w); };
+    m_markup->onShapeFilledChanged = [this](bool filled) { m_view->setShapeFilled(filled); };
+    m_markup->onFontSizeSelected = [this](double size) { m_view->setFontSize(size); };
+    m_markup->onTextBoldChanged = [this](bool bold) { m_view->setTextBold(bold); };
+    m_markup->onTextBackgroundStyleSelected = [this](TextAnnotation::BackgroundStyle style) {
+        m_view->setTextBackgroundStyle(style);
+    };
+    m_markup->onTextBackgroundColorSelected = [this](ui::Color c) { m_view->setTextBackgroundColor(c); };
+    m_markup->onTextBorderColorSelected = [this](ui::Color c) { m_view->setTextBorderColor(c); };
+    m_markup->onListStyleSelected = [this](TextAnnotation::ListStyle style) { m_view->setListStyle(style); };
+    m_markup->onBulletClicked = [this] { m_view->toggleBulletList(); };
+    m_markup->onMenuClosed = [this] { m_view->focusTextEditor(); };
     m_markup->onSignatureClicked = [this] {
         if (onSignatureMenuRequested)
             onSignatureMenuRequested();
@@ -221,6 +146,20 @@ void PdfPage::setMarkupToolbar(MarkupToolbar* toolbar)
     m_markup->onUndo = [this] { m_annotations.undo(); };
     m_markup->onRedo = [this] { m_annotations.redo(); };
     m_markup->setUndoRedoEnabled(m_annotations.canUndo(), m_annotations.canRedo());
+
+    m_view->onMarkupStyleChanged = [this] {
+        if (!m_markup)
+            return;
+        m_markup->setColor(m_view->strokeColor());
+        m_markup->setStrokeWidth(m_view->strokeWidth());
+        m_markup->setShapeFilled(m_view->shapeFilled());
+        m_markup->setFontSize(m_view->fontSize());
+        m_markup->setTextBold(m_view->textBold());
+        m_markup->setTextBackgroundStyle(m_view->textBackgroundStyle());
+        m_markup->setTextBackgroundColor(m_view->textBackgroundColor());
+        m_markup->setTextBorderColor(m_view->textBorderColor());
+        m_markup->setListStyle(m_view->listStyle());
+    };
 }
 
 const std::string& PdfPage::baseBytes()
@@ -248,8 +187,8 @@ void PdfPage::setMarkupShown(bool shown)
         return;
     m_markupShown = shown;
     if (!shown) {
+        m_view->commitTextEdit();
         m_view->setTool(AnnotationTool::Select);
-        m_textCard->setVisible(false);
     }
     setTopInset(m_headerInset);
 }
@@ -365,7 +304,6 @@ void PdfPage::closeCards()
     }
     m_find->setVisible(false);
     m_goToPage->setVisible(false);
-    m_textCard->setVisible(false);
     requestLayout();
 }
 
@@ -449,7 +387,6 @@ void PdfPage::layout()
     };
     place(m_find, FindCard::implicitWidth, FindCard::implicitHeight);
     place(m_goToPage, GoToPageCard::implicitWidth, GoToPageCard::implicitHeight);
-    place(m_textCard, TextNoteCard::implicitWidth, TextNoteCard::implicitHeight);
 
     const ui::Theme& theme = ui::Theme::current();
     m_message->setColor(theme.text);

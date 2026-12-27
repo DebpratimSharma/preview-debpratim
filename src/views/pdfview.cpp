@@ -8,9 +8,11 @@
 #include "ui/animation.h"
 #include "ui/clipboard.h"
 #include "ui/editable_text.h"
+#include "ui/keys.h"
 #include "ui/painter.h"
 #include "ui/path.h"
 #include "ui/scroll_bar.h"
+#include "ui/text_area.h"
 #include "ui/text_layout.h"
 #include "ui/theme.h"
 #include "ui/window.h"
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string_view>
 #include <tuple>
 
 using namespace cutefish;
@@ -135,6 +138,234 @@ static bool opensOutside(const std::string& uri)
     return uri.size() > scheme.size() && (scheme == "http" || scheme == "https" || scheme == "mailto");
 }
 
+static void paintTextBackground(ui::Painter& painter, const ui::RectF& box, double zoom,
+                                TextAnnotation::BackgroundStyle style, ui::Color bgColor, ui::Color borderColor,
+                                ui::Color textColor)
+{
+    const int borderPx = std::max(1, int(std::lround(1.5 * zoom)));
+    const double radius = style == TextAnnotation::BackgroundStyle::Rounded ? 6.0 * zoom : 0.0;
+    if (style != TextAnnotation::BackgroundStyle::None && bgColor.a > 0) {
+        if (radius > 0)
+            painter.fillRoundedRect(box, radius, bgColor);
+        else
+            painter.fillRect(box, bgColor);
+    }
+    const ui::Color effectiveBorder = borderColor.a > 0
+            ? borderColor
+            : (style == TextAnnotation::BackgroundStyle::Bordered ? textColor : ui::Color {0, 0, 0, 0});
+    if (effectiveBorder.a > 0)
+        painter.strokeRoundedRect(box, radius, effectiveBorder, borderPx);
+}
+
+class BulletTextArea : public ui::TextArea
+{
+public:
+    std::function<void()> onCommit;
+    std::function<void()> onCancel;
+    std::function<void()> onUserEdited;
+
+    void setListStyle(TextAnnotation::ListStyle style) { m_listStyle = style; }
+    TextAnnotation::ListStyle listStyle() const { return m_listStyle; }
+
+    void applyListStyle(TextAnnotation::ListStyle style)
+    {
+        m_listStyle = style;
+        const std::string& t = text();
+        const size_t pos = cursorPosition();
+        size_t firstLineStart = 0;
+        size_t lastLineEnd = t.size();
+        if (hasSelection()) {
+            size_t selStart = pos;
+            size_t selEnd = pos;
+            const std::string sel = selectedText();
+            const size_t len = sel.size();
+            if (pos + len <= t.size() && t.compare(pos, len, sel) == 0) {
+                selStart = pos;
+                selEnd = pos + len;
+            } else if (pos >= len && t.compare(pos - len, len, sel) == 0) {
+                selStart = pos - len;
+                selEnd = pos;
+            }
+            firstLineStart = selStart == 0 ? 0 : [&] {
+                const size_t nl = t.rfind('\n', selStart - 1);
+                return nl == std::string::npos ? size_t(0) : nl + 1;
+            }();
+            const size_t nlEnd = t.find('\n', selEnd);
+            lastLineEnd = nlEnd == std::string::npos ? t.size() : nlEnd;
+        }
+
+        const std::string chunk = t.substr(firstLineStart, lastLineEnd - firstLineStart);
+        const std::string converted = applyListStyleToText(chunk, style);
+        select(firstLineStart, lastLineEnd);
+        ui::KeyEvent ev {};
+        ev.text = converted;
+        if (!converted.empty()) {
+            TextArea::keyPress(ev);
+        } else {
+            ev.key = ui::key::BackSpace;
+            TextArea::keyPress(ev);
+        }
+        if (onUserEdited)
+            onUserEdited();
+    }
+
+    void toggleBullets()
+    {
+        applyListStyle(m_listStyle == TextAnnotation::ListStyle::Bullet ? TextAnnotation::ListStyle::None
+                                                                        : TextAnnotation::ListStyle::Bullet);
+    }
+
+protected:
+    bool keyPress(const ui::KeyEvent& event) override
+    {
+        if (event.key == ui::key::Escape) {
+            if (onCommit)
+                onCommit();
+            return true;
+        }
+        if (event.key == ui::key::Return || event.key == ui::key::KeypadEnter) {
+            if (event.modifiers & ui::ControlModifier) {
+                if (onCommit)
+                    onCommit();
+                return true;
+            }
+            const std::string& t = text();
+            const size_t pos = cursorPosition();
+            const size_t lineStart = pos == 0 ? 0 : [&] {
+                const size_t nl = t.rfind('\n', pos - 1);
+                return nl == std::string::npos ? size_t(0) : nl + 1;
+            }();
+            const size_t nlEnd = t.find('\n', pos);
+            const size_t lineEnd = nlEnd == std::string::npos ? t.size() : nlEnd;
+            const std::string_view fullLine(t.data() + lineStart, lineEnd - lineStart);
+            TextAnnotation::ListStyle detectedStyle = TextAnnotation::ListStyle::None;
+            int detectedIdx = 0;
+            const std::string_view pfx = matchListPrefix(fullLine, m_listStyle, &detectedStyle, &detectedIdx);
+            if (!pfx.empty() && pos >= lineStart + pfx.size()) {
+                const std::string_view afterPfx = fullLine.substr(pfx.size());
+                const bool onlySpaces = std::all_of(afterPfx.begin(), afterPfx.end(),
+                                                    [](char c) { return c == ' ' || c == '\t'; });
+                if (onlySpaces) {
+                    select(lineStart, lineEnd);
+                    ui::KeyEvent del {};
+                    del.key = ui::key::BackSpace;
+                    TextArea::keyPress(del);
+                    if (onUserEdited)
+                        onUserEdited();
+                    return true;
+                }
+                ui::KeyEvent ins {};
+                ins.text = std::string("\n") + formatListPrefix(detectedStyle, detectedIdx + 1);
+                TextArea::keyPress(ins);
+                if (onUserEdited)
+                    onUserEdited();
+                return true;
+            }
+        }
+        if (event.key == ui::key::BackSpace && !(event.modifiers & (ui::ControlModifier | ui::ShiftModifier))
+            && !hasSelection()) {
+            const std::string& t = text();
+            const size_t pos = cursorPosition();
+            const size_t lineStart = pos == 0 ? 0 : [&] {
+                const size_t nl = t.rfind('\n', pos - 1);
+                return nl == std::string::npos ? size_t(0) : nl + 1;
+            }();
+            const std::string_view line(t.data() + lineStart, pos - lineStart);
+            const std::string_view pfx = matchListPrefix(line, m_listStyle);
+            if (!pfx.empty() && pos == lineStart + pfx.size()) {
+                select(lineStart, pos);
+                const bool handled = TextArea::keyPress(event);
+                if (onUserEdited)
+                    onUserEdited();
+                return handled;
+            }
+        }
+        const bool handled = TextArea::keyPress(event);
+        if (handled && onUserEdited && (!event.text.empty() || event.key == ui::key::BackSpace
+                                        || event.key == ui::key::Delete)) {
+            onUserEdited();
+        }
+        return handled;
+    }
+
+private:
+    TextAnnotation::ListStyle m_listStyle = TextAnnotation::ListStyle::None;
+};
+
+class LiveTextBox : public ui::View
+{
+public:
+    LiveTextBox()
+    {
+        m_area = addChild<BulletTextArea>();
+        m_area->setFrameVisible(false);
+        m_area->setWrapMode(ui::TextArea::WrapMode::Wrap);
+        m_area->setSelectionColors(ui::Color::rgb(0x0A84FF).withAlpha(0.35), std::nullopt);
+    }
+
+    BulletTextArea* area() const { return m_area; }
+    bool acceptsPointer() const override { return true; }
+
+    void configure(double zoom, const TextAnnotation& ann)
+    {
+        m_zoom = zoom;
+        m_color = ann.color;
+        m_fontSize = ann.fontSize;
+        m_bold = ann.bold;
+        m_bgStyle = ann.backgroundStyle;
+        m_bgColor = ann.backgroundColor;
+        m_borderColor = ann.borderColor;
+        m_area->setListStyle(ann.listStyle);
+        const double pad = std::max(2.0, 4.0 * m_zoom);
+        m_area->setPadding(ui::Margins::all(pad));
+        m_area->setFont("sans-serif", std::max(4.0, m_fontSize * m_zoom), m_bold ? 700 : 400);
+        m_area->setTextColor(m_color);
+        requestLayout();
+        requestPaint();
+    }
+
+    void setZoom(double zoom)
+    {
+        if (std::abs(zoom - m_zoom) < 1e-6)
+            return;
+        m_zoom = zoom;
+        const double pad = std::max(2.0, 4.0 * m_zoom);
+        m_area->setPadding(ui::Margins::all(pad));
+        m_area->setFont("sans-serif", std::max(4.0, m_fontSize * m_zoom), m_bold ? 700 : 400);
+        requestLayout();
+        requestPaint();
+    }
+
+    double neededHeight(double width) const
+    {
+        return m_area->heightForWidth(width);
+    }
+
+protected:
+    void layout() override
+    {
+        m_area->setGeometry(localRect());
+    }
+
+    void paint(ui::Painter& painter) override
+    {
+        const ui::RectF box = localRect();
+        paintTextBackground(painter, box, m_zoom, m_bgStyle, m_bgColor, m_borderColor, m_color);
+        painter.strokeRoundedRect(box, m_bgStyle == TextAnnotation::BackgroundStyle::Rounded ? 6.0 * m_zoom : 1.0,
+                                  ui::Color::rgb(0x0A84FF).withAlpha(0.75), 1);
+    }
+
+private:
+    BulletTextArea* m_area = nullptr;
+    double m_zoom = 1.0;
+    ui::Color m_color {28, 28, 30, 255};
+    double m_fontSize = 14.0;
+    bool m_bold = false;
+    TextAnnotation::BackgroundStyle m_bgStyle = TextAnnotation::BackgroundStyle::None;
+    ui::Color m_bgColor {255, 255, 255, 255};
+    ui::Color m_borderColor {0, 0, 0, 0};
+};
+
 size_t PdfView::TileHash::operator()(const TileKey& key) const
 {
     size_t hash = std::hash<int64_t>()(key.scale);
@@ -154,6 +385,224 @@ public:
         setTouchBehavior(ui::TouchBehavior::SelectText);
         m_autoScroll.setInterval(kAutoScrollInterval);
         m_autoScroll.onTimeout = [this] { autoScroll(); };
+
+        m_textEditor = addChild<LiveTextBox>();
+        m_textEditor->setVisible(false);
+        m_textEditor->area()->onCommit = [this] { m_view->commitTextEdit(); };
+        m_textEditor->area()->onCancel = [this] { m_view->cancelTextEdit(); };
+        m_textEditor->area()->onTextChanged = [this] { updateEditorHeight(); };
+        m_textEditor->area()->onUserEdited = [this] {
+            m_editModified = true;
+            updateEditorHeight();
+        };
+    }
+
+    bool isEditingText() const { return m_textEditor && m_textEditor->isVisible(); }
+    uint64_t editingAnnotationId() const { return isEditingText() ? m_editId : 0; }
+    std::string liveText() const { return m_textEditor ? m_textEditor->area()->text() : std::string(); }
+
+    void startTextEdit(int page, const ui::RectF& pageRect, uint64_t existingId)
+    {
+        if (!m_view->m_document || page < 0 || page >= m_view->m_document->pageCount())
+            return;
+        if (isEditingText())
+            commitTextEdit();
+
+        m_editPage = page;
+        m_editId = existingId;
+        m_editRect = pageRect;
+        m_editSeededList = false;
+        m_editModified = false;
+
+        TextAnnotation cfg;
+        cfg.rect = pageRect;
+        cfg.color = m_view->m_strokeColor;
+        cfg.fontSize = m_view->m_fontSize;
+        cfg.bold = m_view->m_textBold;
+        cfg.backgroundStyle = m_view->m_textBackgroundStyle;
+        cfg.backgroundColor = m_view->m_textBackgroundColor;
+        cfg.borderColor = m_view->m_textBorderColor;
+        cfg.listStyle = m_view->m_listStyle;
+
+        if (existingId != 0 && m_view->m_annotations) {
+            if (const PdfAnnotation* ann = m_view->m_annotations->find(existingId)) {
+                if (const auto* note = std::get_if<TextAnnotation>(&ann->payload)) {
+                    cfg = *note;
+                    m_editRect = note->rect;
+                }
+            }
+        } else if (m_view->m_listStyle != TextAnnotation::ListStyle::None) {
+            cfg.text = formatListPrefix(m_view->m_listStyle, 1);
+            m_editSeededList = true;
+        }
+
+        m_editMinHeight = std::max(32.0, std::min(pageRect.height, cfg.fontSize * 1.6 + 10.0));
+        m_editColor = cfg.color;
+        m_editFontSize = cfg.fontSize;
+        m_editBold = cfg.bold;
+        m_editBgStyle = cfg.backgroundStyle;
+        m_editBgColor = cfg.backgroundColor;
+        m_editBorderColor = cfg.borderColor;
+        m_editListStyle = cfg.listStyle;
+
+        m_textEditor->configure(m_view->m_zoom, cfg);
+        m_textEditor->area()->setText(cfg.text);
+        m_textEditor->setVisible(true);
+        layoutEditor();
+        updateEditorHeight();
+        m_textEditor->area()->setFocus();
+        requestPaint();
+    }
+
+    void syncEditorStyle()
+    {
+        if (!isEditingText())
+            return;
+        m_editColor = m_view->m_strokeColor;
+        m_editFontSize = m_view->m_fontSize;
+        m_editBold = m_view->m_textBold;
+        m_editBgStyle = m_view->m_textBackgroundStyle;
+        m_editBgColor = m_view->m_textBackgroundColor;
+        m_editBorderColor = m_view->m_textBorderColor;
+        m_editListStyle = m_view->m_listStyle;
+        TextAnnotation cfg;
+        cfg.rect = m_editRect;
+        cfg.color = m_editColor;
+        cfg.fontSize = m_editFontSize;
+        cfg.bold = m_editBold;
+        cfg.backgroundStyle = m_editBgStyle;
+        cfg.backgroundColor = m_editBgColor;
+        cfg.borderColor = m_editBorderColor;
+        cfg.listStyle = m_editListStyle;
+        m_editMinHeight = std::max(28.0, cfg.fontSize * 1.6 + 10.0);
+        m_textEditor->configure(m_view->m_zoom, cfg);
+        updateEditorHeight();
+        requestPaint();
+    }
+
+    void applyEditorListStyle(TextAnnotation::ListStyle style)
+    {
+        if (!isEditingText())
+            return;
+        m_editListStyle = style;
+        m_textEditor->area()->applyListStyle(style);
+        m_editModified = true;
+        m_editSeededList = false;
+        updateEditorHeight();
+        m_textEditor->area()->setFocus();
+    }
+
+    void toggleEditorBullets()
+    {
+        if (!isEditingText())
+            return;
+        applyEditorListStyle(m_editListStyle == TextAnnotation::ListStyle::Bullet ? TextAnnotation::ListStyle::None
+                                                                                : TextAnnotation::ListStyle::Bullet);
+    }
+
+    void focusEditor()
+    {
+        if (isEditingText())
+            m_textEditor->area()->setFocus();
+    }
+
+    void commitTextEdit()
+    {
+        if (!isEditingText())
+            return;
+        std::string text = m_textEditor->area()->text();
+        if (m_editSeededList && !m_editModified && text == formatListPrefix(m_editListStyle, 1))
+            text.clear();
+
+        const int page = m_editPage;
+        const uint64_t existingId = m_editId;
+        const ui::RectF rect = m_editRect;
+        const ui::Color color = m_editColor;
+        const double fontSize = m_editFontSize;
+        const bool bold = m_editBold;
+        const TextAnnotation::BackgroundStyle bgStyle = m_editBgStyle;
+        const ui::Color bgColor = m_editBgColor;
+        const ui::Color borderColor = m_editBorderColor;
+        const TextAnnotation::ListStyle listStyle = m_editListStyle;
+
+        m_textEditor->setVisible(false);
+        m_editPage = -1;
+        m_editId = 0;
+
+        if (m_view->m_annotations) {
+            if (existingId != 0) {
+                if (text.empty()) {
+                    m_view->m_annotations->remove(existingId);
+                } else {
+                    TextAnnotation updated;
+                    updated.rect = rect;
+                    updated.text = std::move(text);
+                    updated.color = color;
+                    updated.fontSize = fontSize;
+                    updated.bold = bold;
+                    updated.backgroundStyle = bgStyle;
+                    updated.backgroundColor = bgColor;
+                    updated.borderColor = borderColor;
+                    updated.listStyle = listStyle;
+                    m_view->m_annotations->updatePayload(existingId, std::move(updated));
+                }
+            } else if (!text.empty() && page >= 0) {
+                TextAnnotation note;
+                note.rect = rect;
+                note.text = std::move(text);
+                note.color = color;
+                note.fontSize = fontSize;
+                note.bold = bold;
+                note.backgroundStyle = bgStyle;
+                note.backgroundColor = bgColor;
+                note.borderColor = borderColor;
+                note.listStyle = listStyle;
+                const uint64_t id = m_view->m_annotations->add(page, std::move(note));
+                m_view->setTool(AnnotationTool::Select);
+                m_view->selectAnnotation(id);
+            }
+        }
+        requestPaint();
+    }
+
+    void cancelTextEdit()
+    {
+        if (!isEditingText())
+            return;
+        m_textEditor->setVisible(false);
+        m_editPage = -1;
+        m_editId = 0;
+        requestPaint();
+    }
+
+    void layoutEditor()
+    {
+        if (!isEditingText() || m_editPage < 0 || !m_view->m_document)
+            return;
+        const ui::RectF pr = m_view->pageRect(m_editPage);
+        const ui::PointF pan = m_view->scrollPosition();
+        const double zoom = m_view->m_zoom;
+        m_textEditor->setZoom(zoom);
+        m_textEditor->setGeometry({pr.x + pan.x + m_editRect.x * zoom, pr.y + pan.y + m_editRect.y * zoom,
+                                   m_editRect.width * zoom, m_editRect.height * zoom});
+    }
+
+    void updateEditorHeight()
+    {
+        if (!isEditingText() || m_editPage < 0 || !m_view->m_document)
+            return;
+        const double zoom = m_view->m_zoom;
+        const ui::SizeF pageSize = m_view->m_document->pageSizes()[size_t(m_editPage)];
+        const double viewW = std::max(20.0, m_editRect.width * zoom);
+        const double neededViewH = m_textEditor->neededHeight(viewW);
+        const double neededPageH = neededViewH / zoom;
+        const double maxH = std::max(m_editMinHeight, pageSize.height - m_editRect.y);
+        const double newH = std::clamp(neededPageH, m_editMinHeight, maxH);
+        if (std::abs(newH - m_editRect.height) > 0.5) {
+            m_editRect.height = newH;
+            layoutEditor();
+            requestPaint();
+        }
     }
 
     ui::SizeF sizeHint() const override
@@ -196,6 +645,7 @@ public:
     }
 
 protected:
+    void layout() override { layoutEditor(); }
     void paint(ui::Painter& painter) override;
     void pointerPress(const ui::PointerEvent& event) override;
     void pointerMove(const ui::PointerEvent& event) override;
@@ -222,7 +672,7 @@ private:
     std::optional<pdf::Link> m_pressedLink;
 
     // Active annotation interaction state.
-    enum class DragMode { None, Draw, Highlight, Erase, Shape, MoveAnn, ResizeAnn };
+    enum class DragMode { None, Draw, Highlight, Erase, Shape, TextBox, MoveAnn, ResizeAnn };
     DragMode m_dragMode = DragMode::None;
     int m_dragPage = -1;
     ui::PointF m_dragStartPage;
@@ -232,6 +682,21 @@ private:
     ui::RectF m_annStartBounds;
     int m_resizeHandle = -1; // 0=TL, 1=TR, 2=BR, 3=BL
     TextPosition m_hlAnchor;
+
+    LiveTextBox* m_textEditor = nullptr;
+    int m_editPage = -1;
+    uint64_t m_editId = 0;
+    ui::RectF m_editRect;
+    double m_editMinHeight = 36.0;
+    ui::Color m_editColor {28, 28, 30, 255};
+    double m_editFontSize = 14.0;
+    bool m_editBold = false;
+    TextAnnotation::BackgroundStyle m_editBgStyle = TextAnnotation::BackgroundStyle::None;
+    ui::Color m_editBgColor {255, 255, 255, 255};
+    ui::Color m_editBorderColor {0, 0, 0, 0};
+    TextAnnotation::ListStyle m_editListStyle = TextAnnotation::ListStyle::None;
+    bool m_editSeededList = false;
+    bool m_editModified = false;
 };
 
 bool PdfView::Canvas::caret(ui::PointF content, TextPosition* position, const pdf::PageText** text)
@@ -326,8 +791,12 @@ void PdfView::Canvas::paint(ui::Painter& painter)
             }
         }
         if (m_view->m_annotations) {
-            for (const PdfAnnotation* ann : m_view->m_annotations->forPage(page))
+            const uint64_t editingId = editingAnnotationId();
+            for (const PdfAnnotation* ann : m_view->m_annotations->forPage(page)) {
+                if (editingId != 0 && ann->id == editingId)
+                    continue;
                 paintAnnotation(painter, content, *ann);
+            }
         }
         if (m_dragPage == page) {
             if (m_dragMode == DragMode::Draw && !m_liveInk.empty()) {
@@ -346,14 +815,26 @@ void PdfView::Canvas::paint(ui::Painter& painter)
             } else if (m_dragMode == DragMode::Shape) {
                 PdfAnnotation preview;
                 ShapeAnnotation shape;
-                shape.kind = m_view->m_tool == AnnotationTool::Arrow ? ShapeAnnotation::Kind::Arrow
-                                                                     : ShapeAnnotation::Kind::Rectangle;
+                shape.kind = m_view->m_tool == AnnotationTool::Arrow     ? ShapeAnnotation::Kind::Arrow
+                           : m_view->m_tool == AnnotationTool::Ellipse   ? ShapeAnnotation::Kind::Ellipse
+                           : m_view->m_tool == AnnotationTool::Triangle  ? ShapeAnnotation::Kind::Triangle
+                                                                         : ShapeAnnotation::Kind::Rectangle;
                 shape.start = m_dragStartPage;
                 shape.end = m_dragLastPage;
                 shape.color = m_view->m_strokeColor;
                 shape.strokeWidth = m_view->m_strokeWidth;
+                shape.filled = m_view->m_shapeFilled;
                 preview.payload = shape;
                 paintAnnotation(painter, content, preview);
+            } else if (m_dragMode == DragMode::TextBox) {
+                const double rx = std::min(m_dragStartPage.x, m_dragLastPage.x);
+                const double ry = std::min(m_dragStartPage.y, m_dragLastPage.y);
+                const double rw = std::abs(m_dragLastPage.x - m_dragStartPage.x);
+                const double rh = std::abs(m_dragLastPage.y - m_dragStartPage.y);
+                if (rw > 4.0 || rh > 4.0) {
+                    const ui::RectF box {content.x + rx * zoom, content.y + ry * zoom, rw * zoom, rh * zoom};
+                    painter.strokeRoundedRect(box, 2, ui::Color::rgb(0x0A84FF).withAlpha(0.75), 1);
+                }
             }
         }
         painter.restore();
@@ -411,50 +892,119 @@ void PdfView::Canvas::paintAnnotation(ui::Painter& painter, const ui::RectF& con
                 } else if constexpr (std::is_same_v<T, ShapeAnnotation>) {
                     const ui::PointF a {content.x + item.start.x * zoom, content.y + item.start.y * zoom};
                     const ui::PointF b {content.x + item.end.x * zoom, content.y + item.end.y * zoom};
-                    ui::Path path;
+                    const ui::RectF rect {std::min(a.x, b.x), std::min(a.y, b.y), std::abs(b.x - a.x),
+                                          std::abs(b.y - a.y)};
                     if (item.kind == ShapeAnnotation::Kind::Rectangle) {
-                        const double x = std::min(a.x, b.x);
-                        const double y = std::min(a.y, b.y);
-                        path.addRect({x, y, std::abs(b.x - a.x), std::abs(b.y - a.y)});
+                        if (item.filled) {
+                            painter.fillRect(rect, item.color);
+                        } else {
+                            ui::Path path;
+                            path.addRect(rect);
+                            painter.strokePath(path, item.color, item.strokeWidth * zoom, ui::LineCap::Round,
+                                               ui::LineJoin::Round);
+                        }
+                    } else if (item.kind == ShapeAnnotation::Kind::Ellipse) {
+                        if (item.filled) {
+                            painter.fillEllipse(rect, item.color);
+                        } else {
+                            ui::Path path;
+                            path.addEllipse(rect);
+                            painter.strokePath(path, item.color, item.strokeWidth * zoom, ui::LineCap::Round,
+                                               ui::LineJoin::Round);
+                        }
+                    } else if (item.kind == ShapeAnnotation::Kind::Triangle) {
+                        const ui::PointF v0 {(rect.x + rect.right()) * 0.5, rect.y};
+                        const ui::PointF v1 {rect.right(), rect.bottom()};
+                        const ui::PointF v2 {rect.x, rect.bottom()};
+                        ui::Path path;
+                        path.moveTo(v0);
+                        path.lineTo(v1);
+                        path.lineTo(v2);
+                        path.close();
+                        if (item.filled) {
+                            painter.fillPath(path, item.color);
+                        } else {
+                            painter.strokePath(path, item.color, item.strokeWidth * zoom, ui::LineCap::Round,
+                                               ui::LineJoin::Round);
+                        }
                     } else {
-                        path.moveTo(a);
-                        path.lineTo(b);
                         const double dx = b.x - a.x;
                         const double dy = b.y - a.y;
                         const double len = std::hypot(dx, dy);
-                        if (len > 1.0) {
+                        const double head = std::max(8.0, item.strokeWidth * 3.5) * zoom;
+                        const double wing = head * 0.5;
+                        if (item.filled && len > 1.0) {
                             const double ux = dx / len;
                             const double uy = dy / len;
-                            const double head = std::max(8.0, item.strokeWidth * 3.5) * zoom;
-                            const double wing = head * 0.5;
-                            path.moveTo(b);
-                            path.lineTo(b.x - ux * head - uy * wing, b.y - uy * head + ux * wing);
-                            path.moveTo(b);
-                            path.lineTo(b.x - ux * head + uy * wing, b.y - uy * head - ux * wing);
+                            const ui::PointF shaftEnd {len > head ? b.x - ux * head * 0.85 : a.x,
+                                                       len > head ? b.y - uy * head * 0.85 : a.y};
+                            ui::Path shaft;
+                            shaft.moveTo(a);
+                            shaft.lineTo(shaftEnd);
+                            painter.strokePath(shaft, item.color, item.strokeWidth * zoom, ui::LineCap::Round,
+                                               ui::LineJoin::Round);
+                            ui::Path headPath;
+                            headPath.moveTo(b);
+                            headPath.lineTo(b.x - ux * head - uy * wing, b.y - uy * head + ux * wing);
+                            headPath.lineTo(b.x - ux * head + uy * wing, b.y - uy * head - ux * wing);
+                            headPath.close();
+                            painter.fillPath(headPath, item.color);
+                        } else {
+                            ui::Path path;
+                            path.moveTo(a);
+                            path.lineTo(b);
+                            if (len > 1.0) {
+                                const double ux = dx / len;
+                                const double uy = dy / len;
+                                path.moveTo(b);
+                                path.lineTo(b.x - ux * head - uy * wing, b.y - uy * head + ux * wing);
+                                path.moveTo(b);
+                                path.lineTo(b.x - ux * head + uy * wing, b.y - uy * head - ux * wing);
+                            }
+                            painter.strokePath(path, item.color, item.strokeWidth * zoom, ui::LineCap::Round,
+                                               ui::LineJoin::Round);
                         }
                     }
-                    painter.strokePath(path, item.color, item.strokeWidth * zoom, ui::LineCap::Round,
-                                       ui::LineJoin::Round);
                 } else if constexpr (std::is_same_v<T, TextAnnotation>) {
                     const ui::RectF box {content.x + item.rect.x * zoom, content.y + item.rect.y * zoom,
                                          item.rect.width * zoom, item.rect.height * zoom};
+                    paintTextBackground(painter, box, zoom, item.backgroundStyle, item.backgroundColor,
+                                        item.borderColor, item.color);
                     if (!item.text.empty()) {
-                        ui::TextLayout layout(item.text, ui::FontSpec {"sans-serif", item.fontSize * zoom},
-                                              painter.scale(), false);
-                        layout.setWrap(ui::TextLayout::Wrap::WordOrAnywhere);
-                        layout.setDefaultColor(item.color);
-                        const double lineWidth = std::max(10.0, box.width - 8.0 * zoom);
-                        layout.beginLayout();
-                        double ly = 0;
-                        while (true) {
-                            const int idx = layout.createLine(lineWidth, {0, ly});
-                            if (idx < 0)
+                        painter.save();
+                        painter.clip(box);
+                        const double pad = 4.0 * zoom;
+                        const double lineWidth = std::max(10.0, box.width - 2.0 * pad);
+                        double ly = box.y + pad;
+                        size_t start = 0;
+                        while (start <= item.text.size()) {
+                            const size_t nl = item.text.find('\n', start);
+                            const std::string para = nl == std::string::npos ? item.text.substr(start)
+                                                                             : item.text.substr(start, nl - start);
+                            ui::TextLayout layout(para, ui::FontSpec {"sans-serif", item.fontSize * zoom},
+                                                  painter.scale(), false);
+                            layout.setWrap(ui::TextLayout::Wrap::WordOrAnywhere);
+                            layout.setDefaultColor(item.color);
+                            if (item.bold && !para.empty())
+                                layout.setFormats({{0, para.size(), std::nullopt, true, false, false}});
+                            layout.beginLayout();
+                            double paraH = 0;
+                            while (true) {
+                                const int idx = layout.createLine(lineWidth, {0, paraH});
+                                if (idx < 0)
+                                    break;
+                                const auto& line = layout.lineAt(idx);
+                                paraH += line.ascent + line.descent;
+                            }
+                            layout.endLayout();
+                            if (!para.empty())
+                                layout.draw(painter, {box.x + pad, ly});
+                            ly += paraH;
+                            if (nl == std::string::npos)
                                 break;
-                            const auto& line = layout.lineAt(idx);
-                            ly += line.ascent + line.descent + 2.0 * zoom;
+                            start = nl + 1;
                         }
-                        layout.endLayout();
-                        layout.draw(painter, {box.x + 4.0 * zoom, box.y + 2.0 * zoom});
+                        painter.restore();
                     }
                 } else if constexpr (std::is_same_v<T, SignatureAnnotation>) {
                     if (!item.raster.isNull()) {
@@ -492,6 +1042,8 @@ void PdfView::Canvas::pointerPress(const ui::PointerEvent& event)
     if (!m_view->m_document)
         return;
     if (event.button == ui::MouseButton::Right) {
+        if (isEditingText())
+            commitTextEdit();
         const pdf::Link* link = m_view->linkAt(event.position);
         if (m_view->onContextMenuRequested)
             m_view->onContextMenuRequested(mapToWindow(event.position), link ? link->uri : std::string());
@@ -499,6 +1051,16 @@ void PdfView::Canvas::pointerPress(const ui::PointerEvent& event)
     }
     if (event.button != ui::MouseButton::Left)
         return;
+
+    const bool wasEditingText = isEditingText();
+    if (wasEditingText) {
+        commitTextEdit();
+        if (m_view->m_tool == AnnotationTool::Text) {
+            m_view->setTool(AnnotationTool::Select);
+            return;
+        }
+    }
+
     m_pressed = true;
     m_dragged = false;
     m_pressAt = event.position;
@@ -539,20 +1101,26 @@ void PdfView::Canvas::pointerPress(const ui::PointerEvent& event)
             }
             return;
         case AnnotationTool::Rectangle:
+        case AnnotationTool::Ellipse:
+        case AnnotationTool::Triangle:
         case AnnotationTool::Arrow:
             m_dragMode = DragMode::Shape;
             requestPaint();
             return;
-        case AnnotationTool::Text: {
-            m_pressed = false;
-            const double w = std::min(180.0, std::max(60.0, pageSize.width - m_dragStartPage.x - 8.0));
-            const double h = 36.0;
-            const ui::RectF r {std::min(m_dragStartPage.x, std::max(0.0, pageSize.width - w)),
-                               std::min(m_dragStartPage.y, std::max(0.0, pageSize.height - h)), w, h};
-            if (m_view->onTextAnnotationRequested)
-                m_view->onTextAnnotationRequested(page, r, 0);
+        case AnnotationTool::Text:
+            if (m_view->m_annotations) {
+                if (const PdfAnnotation* ann = m_view->m_annotations->hitTest(page, pagePt, 6.0 / m_view->m_zoom)) {
+                    if (std::holds_alternative<TextAnnotation>(ann->payload)) {
+                        m_pressed = false;
+                        m_view->selectAnnotation(ann->id);
+                        startTextEdit(page, ann->bounds(), ann->id);
+                        return;
+                    }
+                }
+            }
+            m_dragMode = DragMode::TextBox;
+            requestPaint();
             return;
-        }
         case AnnotationTool::Select:
             break;
         }
@@ -571,10 +1139,9 @@ void PdfView::Canvas::pointerPress(const ui::PointerEvent& event)
         }
         if (const PdfAnnotation* ann = m_view->m_annotations->hitTest(page, pagePt, 6.0 / m_view->m_zoom)) {
             m_view->selectAnnotation(ann->id);
-            if (event.clickCount >= 2 && std::holds_alternative<TextAnnotation>(ann->payload)
-                && m_view->onTextAnnotationRequested) {
+            if (event.clickCount >= 2 && std::holds_alternative<TextAnnotation>(ann->payload)) {
                 m_pressed = false;
-                m_view->onTextAnnotationRequested(page, ann->bounds(), ann->id);
+                startTextEdit(page, ann->bounds(), ann->id);
                 return;
             }
             m_dragMode = DragMode::MoveAnn;
@@ -666,6 +1233,7 @@ void PdfView::Canvas::pointerMove(const ui::PointerEvent& event)
             m_dragLastPage = pagePt;
             return;
         case DragMode::Shape:
+        case DragMode::TextBox:
             m_dragLastPage = pagePt;
             requestPaint();
             return;
@@ -785,16 +1353,38 @@ void PdfView::Canvas::pointerRelease(const ui::PointerEvent& event)
             case DragMode::Shape:
                 if (std::hypot(m_dragLastPage.x - m_dragStartPage.x, m_dragLastPage.y - m_dragStartPage.y) > 2.0) {
                     ShapeAnnotation shape;
-                    shape.kind = m_view->m_tool == AnnotationTool::Arrow ? ShapeAnnotation::Kind::Arrow
-                                                                         : ShapeAnnotation::Kind::Rectangle;
+                    shape.kind = m_view->m_tool == AnnotationTool::Arrow     ? ShapeAnnotation::Kind::Arrow
+                               : m_view->m_tool == AnnotationTool::Ellipse   ? ShapeAnnotation::Kind::Ellipse
+                               : m_view->m_tool == AnnotationTool::Triangle  ? ShapeAnnotation::Kind::Triangle
+                                                                             : ShapeAnnotation::Kind::Rectangle;
                     shape.start = m_dragStartPage;
                     shape.end = m_dragLastPage;
                     shape.color = m_view->m_strokeColor;
                     shape.strokeWidth = m_view->m_strokeWidth;
+                    shape.filled = m_view->m_shapeFilled;
                     const uint64_t id = m_view->m_annotations->add(page, std::move(shape));
                     m_view->selectAnnotation(id);
                 }
                 break;
+            case DragMode::TextBox: {
+                const ui::SizeF pageSize = m_view->m_document->pageSizes()[size_t(page)];
+                const double dragW = std::abs(m_dragLastPage.x - m_dragStartPage.x);
+                const double dragH = std::abs(m_dragLastPage.y - m_dragStartPage.y);
+                const double minH = std::max(36.0, m_view->m_fontSize * 1.6 + 10.0);
+                ui::RectF r;
+                if (dragW > 16.0 && dragH > 12.0) {
+                    r = {std::min(m_dragStartPage.x, m_dragLastPage.x),
+                         std::min(m_dragStartPage.y, m_dragLastPage.y),
+                         std::max(60.0, dragW),
+                         std::max(minH, dragH)};
+                } else {
+                    const double w = std::min(220.0, std::max(80.0, pageSize.width - m_dragStartPage.x - 8.0));
+                    r = {std::min(m_dragStartPage.x, std::max(0.0, pageSize.width - w)),
+                         std::min(m_dragStartPage.y, std::max(0.0, pageSize.height - minH)), w, minH};
+                }
+                startTextEdit(page, r, 0);
+                break;
+            }
             case DragMode::MoveAnn:
             case DragMode::ResizeAnn:
                 if (const PdfAnnotation* ann = m_view->m_annotations->find(m_view->m_selectedAnnotation))
@@ -833,6 +1423,7 @@ PdfView::~PdfView() = default;
 
 void PdfView::setDocument(PdfDocument* document)
 {
+    m_canvas->cancelTextEdit();
     m_subscriptions.clear();
     m_pendingTiles.clear();
     m_tilesAsked.clear();
@@ -1439,6 +2030,8 @@ void PdfView::setTool(AnnotationTool tool)
 {
     if (m_tool == tool)
         return;
+    if (tool != AnnotationTool::Text && m_canvas->isEditingText())
+        m_canvas->commitTextEdit();
     m_tool = tool;
     if (tool != AnnotationTool::Select)
         selectAnnotation(0);
@@ -1451,11 +2044,233 @@ void PdfView::setTool(AnnotationTool tool)
 void PdfView::setStrokeColor(ui::Color color)
 {
     m_strokeColor = color;
+    if (m_canvas->isEditingText()) {
+        m_canvas->syncEditorStyle();
+    } else if (m_annotations && m_selectedAnnotation != 0) {
+        if (const PdfAnnotation* ann = m_annotations->find(m_selectedAnnotation)) {
+            AnnotationPayload next = ann->payload;
+            bool changed = false;
+            std::visit(
+                    [color, &changed](auto& item) {
+                        using T = std::decay_t<decltype(item)>;
+                        if constexpr (std::is_same_v<T, TextAnnotation> || std::is_same_v<T, ShapeAnnotation>
+                                      || std::is_same_v<T, InkAnnotation>) {
+                            item.color = color;
+                            changed = true;
+                        } else if constexpr (std::is_same_v<T, HighlightAnnotation>) {
+                            item.color = color.withAlpha(0.35);
+                            changed = true;
+                        }
+                    },
+                    next);
+            if (changed)
+                m_annotations->updatePayload(m_selectedAnnotation, std::move(next));
+        }
+    }
 }
 
 void PdfView::setStrokeWidth(double width)
 {
     m_strokeWidth = std::clamp(width, 0.5, 24.0);
+    if (m_annotations && m_selectedAnnotation != 0) {
+        if (const PdfAnnotation* ann = m_annotations->find(m_selectedAnnotation)) {
+            AnnotationPayload next = ann->payload;
+            bool changed = false;
+            std::visit(
+                    [w = m_strokeWidth, &changed](auto& item) {
+                        using T = std::decay_t<decltype(item)>;
+                        if constexpr (std::is_same_v<T, ShapeAnnotation> || std::is_same_v<T, InkAnnotation>) {
+                            item.strokeWidth = w;
+                            changed = true;
+                        }
+                    },
+                    next);
+            if (changed)
+                m_annotations->updatePayload(m_selectedAnnotation, std::move(next));
+        }
+    }
+}
+
+void PdfView::setShapeFilled(bool filled)
+{
+    m_shapeFilled = filled;
+    if (m_annotations && m_selectedAnnotation != 0) {
+        if (const PdfAnnotation* ann = m_annotations->find(m_selectedAnnotation)) {
+            if (const auto* shape = std::get_if<ShapeAnnotation>(&ann->payload)) {
+                ShapeAnnotation next = *shape;
+                next.filled = filled;
+                m_annotations->updatePayload(m_selectedAnnotation, std::move(next));
+            }
+        }
+    }
+}
+
+void PdfView::setFontSize(double size)
+{
+    m_fontSize = std::clamp(size, 6.0, 200.0);
+    if (m_canvas->isEditingText()) {
+        m_canvas->syncEditorStyle();
+    } else if (m_annotations && m_selectedAnnotation != 0) {
+        if (const PdfAnnotation* ann = m_annotations->find(m_selectedAnnotation)) {
+            if (const auto* note = std::get_if<TextAnnotation>(&ann->payload)) {
+                TextAnnotation next = *note;
+                next.fontSize = m_fontSize;
+                m_annotations->updatePayload(m_selectedAnnotation, std::move(next));
+            }
+        }
+    }
+}
+
+void PdfView::setTextBold(bool bold)
+{
+    m_textBold = bold;
+    if (m_canvas->isEditingText()) {
+        m_canvas->syncEditorStyle();
+    } else if (m_annotations && m_selectedAnnotation != 0) {
+        if (const PdfAnnotation* ann = m_annotations->find(m_selectedAnnotation)) {
+            if (const auto* note = std::get_if<TextAnnotation>(&ann->payload)) {
+                TextAnnotation next = *note;
+                next.bold = bold;
+                m_annotations->updatePayload(m_selectedAnnotation, std::move(next));
+            }
+        }
+    }
+}
+
+void PdfView::setTextBackgroundStyle(TextAnnotation::BackgroundStyle style)
+{
+    m_textBackgroundStyle = style;
+    if (m_canvas->isEditingText()) {
+        m_canvas->syncEditorStyle();
+    } else if (m_annotations && m_selectedAnnotation != 0) {
+        if (const PdfAnnotation* ann = m_annotations->find(m_selectedAnnotation)) {
+            if (const auto* note = std::get_if<TextAnnotation>(&ann->payload)) {
+                TextAnnotation next = *note;
+                next.backgroundStyle = style;
+                m_annotations->updatePayload(m_selectedAnnotation, std::move(next));
+            }
+        }
+    }
+}
+
+void PdfView::setTextBackgroundColor(ui::Color color)
+{
+    m_textBackgroundColor = color;
+    if (color.a == 0) {
+        if (m_textBackgroundStyle != TextAnnotation::BackgroundStyle::Bordered)
+            m_textBackgroundStyle = TextAnnotation::BackgroundStyle::None;
+    } else if (m_textBackgroundStyle == TextAnnotation::BackgroundStyle::None) {
+        m_textBackgroundStyle = TextAnnotation::BackgroundStyle::Solid;
+    }
+    if (m_canvas->isEditingText()) {
+        m_canvas->syncEditorStyle();
+    } else if (m_annotations && m_selectedAnnotation != 0) {
+        if (const PdfAnnotation* ann = m_annotations->find(m_selectedAnnotation)) {
+            if (const auto* note = std::get_if<TextAnnotation>(&ann->payload)) {
+                TextAnnotation next = *note;
+                next.backgroundColor = color;
+                next.backgroundStyle = m_textBackgroundStyle;
+                m_annotations->updatePayload(m_selectedAnnotation, std::move(next));
+            }
+        }
+    }
+    if (onMarkupStyleChanged)
+        onMarkupStyleChanged();
+}
+
+void PdfView::setTextBorderColor(ui::Color color)
+{
+    m_textBorderColor = color;
+    if (color.a > 0 && m_textBackgroundStyle == TextAnnotation::BackgroundStyle::None) {
+        m_textBackgroundStyle = TextAnnotation::BackgroundStyle::Bordered;
+        m_textBackgroundColor = {0, 0, 0, 0};
+    }
+    if (m_canvas->isEditingText()) {
+        m_canvas->syncEditorStyle();
+    } else if (m_annotations && m_selectedAnnotation != 0) {
+        if (const PdfAnnotation* ann = m_annotations->find(m_selectedAnnotation)) {
+            if (const auto* note = std::get_if<TextAnnotation>(&ann->payload)) {
+                TextAnnotation next = *note;
+                next.borderColor = color;
+                if (color.a > 0 && next.backgroundStyle == TextAnnotation::BackgroundStyle::None) {
+                    next.backgroundStyle = TextAnnotation::BackgroundStyle::Bordered;
+                    next.backgroundColor = {0, 0, 0, 0};
+                }
+                m_annotations->updatePayload(m_selectedAnnotation, std::move(next));
+            }
+        }
+    }
+    if (onMarkupStyleChanged)
+        onMarkupStyleChanged();
+}
+
+void PdfView::setListStyle(TextAnnotation::ListStyle style)
+{
+    m_listStyle = style;
+    if (m_canvas->isEditingText()) {
+        m_canvas->applyEditorListStyle(style);
+        if (onMarkupStyleChanged)
+            onMarkupStyleChanged();
+        return;
+    }
+    if (m_annotations && m_selectedAnnotation != 0) {
+        if (const PdfAnnotation* ann = m_annotations->find(m_selectedAnnotation)) {
+            if (const auto* note = std::get_if<TextAnnotation>(&ann->payload)) {
+                TextAnnotation next = *note;
+                next.listStyle = style;
+                next.text = applyListStyleToText(next.text, style);
+                m_annotations->updatePayload(m_selectedAnnotation, std::move(next));
+                if (onMarkupStyleChanged)
+                    onMarkupStyleChanged();
+                return;
+            }
+        }
+    }
+    if (style != TextAnnotation::ListStyle::None && m_tool != AnnotationTool::Text)
+        setTool(AnnotationTool::Text);
+    if (onMarkupStyleChanged)
+        onMarkupStyleChanged();
+}
+
+void PdfView::setBulletMode(bool enabled)
+{
+    setListStyle(enabled ? TextAnnotation::ListStyle::Bullet : TextAnnotation::ListStyle::None);
+}
+
+void PdfView::toggleBulletList()
+{
+    setListStyle(m_listStyle == TextAnnotation::ListStyle::Bullet ? TextAnnotation::ListStyle::None
+                                                                  : TextAnnotation::ListStyle::Bullet);
+}
+
+bool PdfView::isEditingText() const
+{
+    return m_canvas->isEditingText();
+}
+
+void PdfView::startTextEdit(int page, const ui::RectF& pageRect, uint64_t existingId)
+{
+    m_canvas->startTextEdit(page, pageRect, existingId);
+}
+
+void PdfView::commitTextEdit()
+{
+    m_canvas->commitTextEdit();
+}
+
+void PdfView::cancelTextEdit()
+{
+    m_canvas->cancelTextEdit();
+}
+
+void PdfView::focusTextEditor()
+{
+    m_canvas->focusEditor();
+}
+
+std::string PdfView::liveText() const
+{
+    return m_canvas->liveText();
 }
 
 void PdfView::selectAnnotation(uint64_t id)
@@ -1463,6 +2278,25 @@ void PdfView::selectAnnotation(uint64_t id)
     if (m_selectedAnnotation == id)
         return;
     m_selectedAnnotation = id;
+    if (id != 0 && m_annotations) {
+        if (const PdfAnnotation* ann = m_annotations->find(id)) {
+            if (const auto* shape = std::get_if<ShapeAnnotation>(&ann->payload)) {
+                m_shapeFilled = shape->filled;
+                m_strokeColor = shape->color;
+                m_strokeWidth = shape->strokeWidth;
+            } else if (const auto* note = std::get_if<TextAnnotation>(&ann->payload)) {
+                m_strokeColor = note->color;
+                m_fontSize = note->fontSize;
+                m_textBold = note->bold;
+                m_textBackgroundStyle = note->backgroundStyle;
+                m_textBackgroundColor = note->backgroundColor;
+                m_textBorderColor = note->borderColor;
+                m_listStyle = note->listStyle;
+            }
+            if (onMarkupStyleChanged)
+                onMarkupStyleChanged();
+        }
+    }
     m_canvas->requestPaint();
     if (onSelectedAnnotationChanged)
         onSelectedAnnotationChanged();

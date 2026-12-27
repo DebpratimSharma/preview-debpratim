@@ -866,7 +866,7 @@ void PreviewWindow::openSignatureMenu()
         m_contextMenu->addItem(tr("Clear Saved Signatures"),
                                [this] { m_application.settings().clearSignatures(); });
     }
-    ui::HeaderButton* btn = m_root->pdf->markupToolbar()->signatureButton();
+    ui::View* btn = m_root->pdf->markupToolbar()->signatureButton();
     const ui::RectF g = btn->geometry();
     const ui::PointF pos = btn->mapToWindow({0, g.height});
     m_contextMenu->popup(m_window.get(), pos);
@@ -928,6 +928,7 @@ bool PreviewWindow::savePdf()
 {
     if (isWelcome() || m_kind != DocumentKind::Pdf || !m_root->pdf->isReady())
         return false;
+    m_root->pdf->view()->commitTextEdit();
     const std::string path = m_root->pdf->path();
     const std::string& base = m_root->pdf->baseBytes();
     std::string error;
@@ -952,6 +953,7 @@ void PreviewWindow::savePdfAs()
 {
     if (isWelcome() || m_kind != DocumentKind::Pdf || !m_root->pdf->isReady())
         return;
+    m_root->pdf->view()->commitTextEdit();
     m_chooser = std::make_unique<ui::FileChooser>(m_window.get());
     m_chooser->setMode(ui::FileChooser::Mode::SaveFile);
     m_chooser->setTitle(tr("Save As"));
@@ -1135,6 +1137,8 @@ void PreviewWindow::forceClose()
 
 void PreviewWindow::close()
 {
+    if (!isWelcome() && m_kind == DocumentKind::Pdf && m_root->pdf->isReady())
+        m_root->pdf->view()->commitTextEdit();
     if (hasUnsavedChanges()) {
         promptSaveBeforeClose();
         return;

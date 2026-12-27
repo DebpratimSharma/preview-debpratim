@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -244,6 +245,38 @@ std::map<std::string, std::string> parseDict(const std::string& data, size_t pos
     return dict;
 }
 
+bool parseIntToken(const std::string& tok, int& out)
+{
+    if (tok.empty())
+        return false;
+    try {
+        size_t idx = 0;
+        const int v = std::stoi(tok, &idx);
+        if (idx == 0)
+            return false;
+        out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parseSizeToken(const std::string& tok, size_t& out)
+{
+    if (tok.empty() || tok[0] == '-')
+        return false;
+    try {
+        size_t idx = 0;
+        const unsigned long long v = std::stoull(tok, &idx);
+        if (idx == 0)
+            return false;
+        out = size_t(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool parseRef(const std::string& val, int& objNum)
 {
     size_t pos = 0;
@@ -414,7 +447,7 @@ public:
 private:
     bool parseXRefAt(size_t offset, bool isLatest)
     {
-        if (offset >= m_bytes.size())
+        if (offset >= m_bytes.size() || !m_visitedXRefs.insert(offset).second)
             return false;
         if (isLatest)
             m_lastXRefOffset = offset;
@@ -427,12 +460,22 @@ private:
                     pos += 7;
                     break;
                 }
-                const int startObj = std::stoi(readToken(m_bytes, pos));
-                const int count = std::stoi(readToken(m_bytes, pos));
+                int startObj = 0;
+                int count = 0;
+                if (!parseIntToken(readToken(m_bytes, pos), startObj)
+                    || !parseIntToken(readToken(m_bytes, pos), count) || count < 0) {
+                    return false;
+                }
                 for (int i = 0; i < count; ++i) {
-                    const size_t off = std::stoull(readToken(m_bytes, pos));
-                    const int gen = std::stoi(readToken(m_bytes, pos));
+                    size_t off = 0;
+                    int gen = 0;
+                    if (!parseSizeToken(readToken(m_bytes, pos), off)
+                        || !parseIntToken(readToken(m_bytes, pos), gen)) {
+                        return false;
+                    }
                     const std::string kind = readToken(m_bytes, pos);
+                    if (kind.empty())
+                        return false;
                     const int objNum = startObj + i;
                     m_maxObjNum = std::max(m_maxObjNum, objNum);
                     if (kind == "n" && m_xref.find(objNum) == m_xref.end()) {
@@ -450,10 +493,9 @@ private:
                     m_trailerId = it->second;
             }
             if (auto it = trailer.find("Prev"); it != trailer.end()) {
-                try {
-                    parseXRefAt(std::stoull(it->second), false);
-                } catch (...) {
-                }
+                size_t prevOffset = 0;
+                if (parseSizeToken(it->second, prevOffset))
+                    parseXRefAt(prevOffset, false);
             }
             return true;
         }
@@ -485,14 +527,9 @@ private:
         if (dataStart < m_bytes.size() && m_bytes[dataStart] == '\n')
             ++dataStart;
         int length = 0;
-        if (auto it = dict.find("Length"); it != dict.end()) {
-            try {
-                length = std::stoi(it->second);
-            } catch (...) {
-                return false;
-            }
-        }
-        if (dataStart + size_t(length) > m_bytes.size())
+        if (auto it = dict.find("Length"); it == dict.end() || !parseIntToken(it->second, length) || length < 0)
+            return false;
+        if (size_t(length) > m_bytes.size() - dataStart)
             return false;
         std::string raw;
         const auto filterIt = dict.find("Filter");
@@ -503,16 +540,21 @@ private:
             raw.assign(m_bytes.data() + dataStart, size_t(length));
         }
 
-        const auto w = parseIntArray(dict.at("W"));
-        if (w.size() != 3)
+        const auto wIt = dict.find("W");
+        if (wIt == dict.end())
+            return false;
+        const auto w = parseIntArray(wIt->second);
+        if (w.size() != 3 || w[0] < 0 || w[1] < 0 || w[2] < 0 || w[0] > 8 || w[1] > 8 || w[2] > 8)
             return false;
         const int entrySize = w[0] + w[1] + w[2];
         if (entrySize <= 0)
             return false;
 
         int sizeVal = 0;
-        if (auto it = dict.find("Size"); it != dict.end())
-            sizeVal = std::stoi(it->second);
+        if (auto it = dict.find("Size"); it != dict.end()) {
+            if (!parseIntToken(it->second, sizeVal) || sizeVal < 0)
+                return false;
+        }
         std::vector<int> indexArr;
         if (auto it = dict.find("Index"); it != dict.end())
             indexArr = parseIntArray(it->second);
@@ -530,6 +572,8 @@ private:
         for (size_t k = 0; k + 1 < indexArr.size(); k += 2) {
             const int startObj = indexArr[k];
             const int count = indexArr[k + 1];
+            if (count < 0)
+                return false;
             for (int i = 0; i < count && cursor + size_t(entrySize) <= raw.size(); ++i) {
                 const int type = w[0] > 0 ? int(readUint(cursor, w[0])) : 1;
                 const size_t f1 = readUint(cursor + size_t(w[0]), w[1]);
@@ -543,10 +587,9 @@ private:
             }
         }
         if (auto it = dict.find("Prev"); it != dict.end()) {
-            try {
-                parseXRefAt(std::stoull(it->second), false);
-            } catch (...) {
-            }
+            size_t prevOffset = 0;
+            if (parseSizeToken(it->second, prevOffset))
+                parseXRefAt(prevOffset, false);
         }
         return true;
     }
@@ -573,9 +616,19 @@ private:
                 ++dataStart;
             if (dataStart < m_bytes.size() && m_bytes[dataStart] == '\n')
                 ++dataStart;
-            const int length = std::stoi(dict.at("Length"));
-            const int first = std::stoi(dict.at("First"));
-            const int n = std::stoi(dict.at("N"));
+            int length = 0;
+            int first = 0;
+            int n = 0;
+            const auto lenIt = dict.find("Length");
+            const auto firstIt = dict.find("First");
+            const auto nIt = dict.find("N");
+            if (lenIt == dict.end() || firstIt == dict.end() || nIt == dict.end()
+                || !parseIntToken(lenIt->second, length) || length < 0
+                || !parseIntToken(firstIt->second, first) || first < 0
+                || !parseIntToken(nIt->second, n) || n < 0
+                || size_t(length) > m_bytes.size() - dataStart) {
+                return {};
+            }
             std::string raw;
             if (!flateDecompress(reinterpret_cast<const uint8_t*>(m_bytes.data() + dataStart), size_t(length), raw))
                 return {};
@@ -584,8 +637,12 @@ private:
             size_t hpos = 0;
             for (int i = 0; i < n; ++i) {
                 readToken(parsed.data, hpos); // objNum
-                const int off = std::stoi(readToken(parsed.data, hpos));
-                parsed.offsets.push_back(size_t(first + off));
+                int off = 0;
+                if (!parseIntToken(readToken(parsed.data, hpos), off) || off < 0
+                    || size_t(first) + size_t(off) >= parsed.data.size()) {
+                    return {};
+                }
+                parsed.offsets.push_back(size_t(first) + size_t(off));
             }
             it = m_objStmCache.emplace(stmObjNum, std::move(parsed)).first;
         }
@@ -623,6 +680,7 @@ private:
     const std::string& m_bytes;
     std::unordered_map<int, XRefEntry> m_xref;
     std::unordered_map<int, ObjStmData> m_objStmCache;
+    std::set<size_t> m_visitedXRefs;
     bool m_usesXRefStream = false;
     int m_rootObj = 0;
     int m_maxObjNum = 0;

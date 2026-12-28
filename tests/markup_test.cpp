@@ -26,6 +26,7 @@
 
 #include <filesystem>
 #include <string>
+#include <zlib.h>
 
 using namespace cutefish::ui;
 using namespace std::chrono_literals;
@@ -707,4 +708,180 @@ TEST(MarkupUiTest, StrokeWidthSingleCheckAndFontSizeNotBold)
     tb->activeMenu()->close();
 
     Theme::setCurrent(Theme::light());
+}
+
+TEST(MarkupCoreTest, PdfWriterHandlesXRefStreamPredictorHybridXRefStmAndObjStm)
+{
+    auto deflateBytes = [](const std::string& input) {
+        z_stream strm {};
+        EXPECT_EQ(deflateInit(&strm, Z_DEFAULT_COMPRESSION), Z_OK);
+        strm.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+        strm.avail_in = uInt(input.size());
+        std::string out;
+        char buf[4096];
+        int ret = Z_OK;
+        do {
+            strm.next_out = reinterpret_cast<Bytef*>(buf);
+            strm.avail_out = sizeof(buf);
+            ret = deflate(&strm, Z_FINISH);
+            out.append(buf, sizeof(buf) - strm.avail_out);
+        } while (ret != Z_STREAM_END);
+        deflateEnd(&strm);
+        return out;
+    };
+
+    auto encodePngUp = [](const std::string& rows, size_t cols) {
+        std::string out;
+        std::vector<uint8_t> prev(cols, 0);
+        for (size_t off = 0; off < rows.size(); off += cols) {
+            out.push_back(char(2)); // PNG Up predictor
+            for (size_t i = 0; i < cols; ++i) {
+                const uint8_t cur = static_cast<uint8_t>(rows[off + i]);
+                out.push_back(char(uint8_t(cur - prev[i])));
+                prev[i] = cur;
+            }
+        }
+        return out;
+    };
+
+    // Build ObjStm containing:
+    //  obj 1 (idx 0): Catalog with nested dict containing ">>" in a string & empty name "/"
+    //  obj 2 (idx 1): Pages with indirect Kids [ 3 0 R ] -> obj 6
+    //  obj 3 (idx 2): Page
+    const std::string obj1 = "<< /Type /Catalog /PieceInfo << /App << /Tag (keep >> intact) >> >> /Empty / /Pages 2 0 R >>";
+    const std::string obj2 = "<< /Type /Pages /Kids 6 0 R /Count 1 >>";
+    const std::string obj3 = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R >>";
+    const std::string stmBody = obj1 + " " + obj2 + " " + obj3;
+    const size_t o1 = 0;
+    const size_t o2 = obj1.size() + 1;
+    const size_t o3 = o2 + obj2.size() + 1;
+    const std::string header = "1 " + std::to_string(o1) + " 2 " + std::to_string(o2) + " 3 " + std::to_string(o3) + " ";
+    const std::string objStmRaw = header + stmBody;
+    const std::string objStmComp = deflateBytes(objStmRaw);
+
+    // Build PDF 1.5 with PNG-Up predicted XRef stream and indirect /Length for ObjStm.
+    auto buildPredictedXRefPdf = [&]() {
+        std::string pdf = "%PDF-1.5\n";
+        std::vector<size_t> off(9, 0);
+        off[4] = pdf.size();
+        pdf += "4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n";
+        off[6] = pdf.size();
+        pdf += "6 0 obj\n[ 3 0 R ]\nendobj\n";
+        off[7] = pdf.size();
+        pdf += "7 0 obj\n" + std::to_string(objStmComp.size()) + "\nendobj\n";
+        off[5] = pdf.size();
+        pdf += "5 0 obj\n<< /Type /ObjStm /N 3 /First " + std::to_string(header.size())
+               + " /Filter /FlateDecode /Length 7 0 R >>\nstream\n" + objStmComp + "\nendstream\nendobj\n";
+
+        off[8] = pdf.size();
+        auto row5 = [](uint8_t t, uint32_t f1, uint8_t f2) {
+            std::string r;
+            r.push_back(char(t));
+            r.push_back(char((f1 >> 16) & 0xff));
+            r.push_back(char((f1 >> 8) & 0xff));
+            r.push_back(char(f1 & 0xff));
+            r.push_back(char(f2));
+            return r;
+        };
+        std::string rows;
+        rows += row5(0, 0, 255);      // 0: free
+        rows += row5(2, 5, 0);        // 1: Catalog in ObjStm 5 idx 0
+        rows += row5(2, 5, 1);        // 2: Pages in ObjStm 5 idx 1
+        rows += row5(2, 5, 2);        // 3: Page in ObjStm 5 idx 2
+        rows += row5(1, uint32_t(off[4]), 0);
+        rows += row5(1, uint32_t(off[5]), 0);
+        rows += row5(1, uint32_t(off[6]), 0);
+        rows += row5(1, uint32_t(off[7]), 0);
+        rows += row5(1, uint32_t(off[8]), 0);
+        const std::string compXref = deflateBytes(encodePngUp(rows, 5));
+        pdf += "8 0 obj\n<< /Type /XRef /Size 9 /W [1 3 1] /Root 1 0 R /Filter /FlateDecode "
+               "/DecodeParms << /Columns 5 /Predictor 12 >> /Length "
+               + std::to_string(compXref.size()) + " >>\nstream\n" + compXref
+               + "\nendstream\nendobj\nstartxref\n" + std::to_string(off[8]) + "\n%%EOF\n";
+        return pdf;
+    };
+
+    // Build Hybrid XRef PDF (classic xref with 'f' stubs for objects 1..3 + /XRefStm).
+    auto buildHybridPdf = [&]() {
+        std::string pdf = "%PDF-1.5\n";
+        std::vector<size_t> off(9, 0);
+        off[4] = pdf.size();
+        pdf += "4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n";
+        off[6] = pdf.size();
+        pdf += "6 0 obj\n[ 3 0 R ]\nendobj\n";
+        off[7] = pdf.size();
+        pdf += "7 0 obj\n" + std::to_string(objStmComp.size()) + "\nendobj\n";
+        off[5] = pdf.size();
+        pdf += "5 0 obj\n<< /Type /ObjStm /N 3 /First " + std::to_string(header.size())
+               + " /Filter /FlateDecode /Length 7 0 R >>\nstream\n" + objStmComp + "\nendstream\nendobj\n";
+
+        off[8] = pdf.size();
+        auto row5 = [](uint8_t t, uint32_t f1, uint8_t f2) {
+            std::string r;
+            r.push_back(char(t));
+            r.push_back(char((f1 >> 16) & 0xff));
+            r.push_back(char((f1 >> 8) & 0xff));
+            r.push_back(char(f1 & 0xff));
+            r.push_back(char(f2));
+            return r;
+        };
+        std::string xstmRows;
+        xstmRows += row5(2, 5, 0);
+        xstmRows += row5(2, 5, 1);
+        xstmRows += row5(2, 5, 2);
+        const std::string compXstm = deflateBytes(xstmRows);
+        pdf += "8 0 obj\n<< /Type /XRef /Size 9 /Index [1 3] /W [1 3 1] /Filter /FlateDecode /Length "
+               + std::to_string(compXstm.size()) + " >>\nstream\n" + compXstm + "\nendstream\nendobj\n";
+
+        const size_t xrefOff = pdf.size();
+        auto entry = [](size_t o, int gen, char kind) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%010zu %05d %c \n", o, gen, kind);
+            return std::string(buf);
+        };
+        pdf += "xref\n0 9\n";
+        pdf += entry(0, 65535, 'f');
+        pdf += entry(0, 65535, 'f'); // hybrid placeholder for compressed obj 1
+        pdf += entry(0, 65535, 'f'); // hybrid placeholder for compressed obj 2
+        pdf += entry(0, 65535, 'f'); // hybrid placeholder for compressed obj 3
+        pdf += entry(off[4], 0, 'n');
+        pdf += entry(off[5], 0, 'n');
+        pdf += entry(off[6], 0, 'n');
+        pdf += entry(off[7], 0, 'n');
+        pdf += entry(off[8], 0, 'n');
+        pdf += "trailer\n<< /Size 9 /Root 1 0 R /XRefStm " + std::to_string(off[8]) + " >>\nstartxref\n"
+               + std::to_string(xrefOff) + "\n%%EOF\n";
+        return pdf;
+    };
+
+    TemporaryDir dir;
+    for (const auto& [name, bytes] : {std::pair {"predicted.pdf", buildPredictedXRefPdf()},
+                                      std::pair {"hybrid.pdf", buildHybridPdf()}}) {
+        const std::string inPath = writeFile(dir.filePath(name), bytes);
+        const std::string outPath = dir.filePath(std::string("saved_") + name);
+
+        PdfAnnotations anns;
+        ShapeAnnotation box;
+        box.kind = ShapeAnnotation::Kind::Rectangle;
+        box.start = {20, 20};
+        box.end = {120, 120};
+        box.color = Color {0, 122, 255, 255};
+        box.filled = true;
+        anns.add(0, box);
+
+        std::string err;
+        ASSERT_TRUE(PdfWriter::save(inPath, outPath, anns, &err)) << name << ": " << err;
+
+        // Verify PDFium opens and renders the saved blue rectangle, AND a second incremental save works.
+        auto opened = cutefish::pdf::Document::open(outPath);
+        ASSERT_EQ(opened.status, cutefish::pdf::Document::Status::Opened) << name;
+        const auto bmp = opened.document->render(0, 1.0, {0, 0, 200, 200});
+        ASSERT_FALSE(bmp.isNull()) << name;
+        const uint32_t centerPx = bmp.pixels[70u * 200u + 70u];
+        EXPECT_GT(centerPx & 0xff, 200u) << name;
+        EXPECT_LT((centerPx >> 16) & 0xff, 40u) << name;
+
+        const std::string outPath2 = dir.filePath(std::string("saved2_") + name);
+        ASSERT_TRUE(PdfWriter::save(outPath, outPath2, anns, &err)) << name << " second save: " << err;
+    }
 }

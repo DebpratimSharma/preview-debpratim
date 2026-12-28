@@ -94,6 +94,7 @@ void PreviewWindow::buildMainMenu()
     const size_t selectAll = edit->addItem(tr("Select All"), [this] { this->selectAll(); });
     edit->setItemKeyEquivalent(selectAll, "a", ctrl);
     const size_t deleteAnnRow = edit->addItem(tr("Delete Annotation"), [this] { deleteSelectedAnnotation(); });
+    edit->setItemKeyEquivalent(deleteAnnRow, "Delete", 0);
     edit->addSeparator();
     const size_t find = edit->addItem(tr("Find…"), [this] { showFind(); });
     edit->setItemKeyEquivalent(find, "f", ctrl);

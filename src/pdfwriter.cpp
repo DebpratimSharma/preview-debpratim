@@ -168,15 +168,22 @@ void skipValue(const std::string& data, size_t& pos)
     if (c == '<') {
         if (pos + 1 < data.size() && data[pos + 1] == '<') {
             pos += 2;
-            int depth = 1;
-            while (pos < data.size() && depth > 0) {
-                const std::string tok = readToken(data, pos);
-                if (tok.empty())
+            while (pos < data.size()) {
+                pos = skipWsAndComments(data, pos);
+                if (pos >= data.size())
                     break;
-                if (tok == "<<")
-                    ++depth;
-                else if (tok == ">>")
-                    --depth;
+                if (pos + 1 < data.size() && data[pos] == '>' && data[pos + 1] == '>') {
+                    pos += 2;
+                    break;
+                }
+                if (data[pos] == '>') {
+                    ++pos;
+                    continue;
+                }
+                const size_t before = pos;
+                skipValue(data, pos);
+                if (pos == before)
+                    ++pos;
             }
             return;
         }
@@ -188,26 +195,25 @@ void skipValue(const std::string& data, size_t& pos)
     }
     if (c == '[') {
         ++pos;
-        int depth = 1;
-        while (pos < data.size() && depth > 0) {
+        while (pos < data.size()) {
             pos = skipWsAndComments(data, pos);
             if (pos >= data.size())
                 break;
-            if (data[pos] == '[') {
-                ++depth;
+            if (data[pos] == ']') {
                 ++pos;
-            } else if (data[pos] == ']') {
-                --depth;
-                ++pos;
-            } else {
-                skipValue(data, pos);
+                break;
             }
+            const size_t before = pos;
+            skipValue(data, pos);
+            if (pos == before)
+                ++pos;
         }
         return;
     }
     if (c == '/') {
-        readToken(data, pos); // '/'
-        readToken(data, pos); // name
+        ++pos;
+        while (pos < data.size() && !isWhitespace(data[pos]) && !isDelimiter(data[pos]))
+            ++pos;
         return;
     }
     const std::string t1 = readToken(data, pos);
@@ -236,23 +242,137 @@ std::map<std::string, std::string> parseDict(const std::string& data, size_t pos
             break;
         if (key != "/")
             continue;
-        const std::string name = readToken(data, pos);
+        const size_t nameStart = pos;
+        while (pos < data.size() && !isWhitespace(data[pos]) && !isDelimiter(data[pos]))
+            ++pos;
+        const std::string name = data.substr(nameStart, pos - nameStart);
         pos = skipWsAndComments(data, pos);
         const size_t valStart = pos;
         skipValue(data, pos);
-        dict[name] = data.substr(valStart, pos - valStart);
+        if (!name.empty())
+            dict[name] = data.substr(valStart, pos - valStart);
     }
     return dict;
 }
 
+std::string extractName(const std::string& val)
+{
+    size_t pos = skipWsAndComments(val, 0);
+    if (pos >= val.size() || val[pos] != '/')
+        return {};
+    ++pos;
+    const size_t start = pos;
+    while (pos < val.size() && !isWhitespace(val[pos]) && !isDelimiter(val[pos]))
+        ++pos;
+    return val.substr(start, pos - start);
+}
+
+bool decodePredictor(const std::string& raw, int predictor, int columns, int colors, int bpc, std::string& out)
+{
+    if (predictor <= 1) {
+        out = raw;
+        return true;
+    }
+    if (columns <= 0 || colors <= 0 || (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16))
+        return false;
+
+    const size_t rowBits = size_t(columns) * size_t(colors) * size_t(bpc);
+    const size_t rowBytes = (rowBits + 7) / 8;
+    if (rowBytes == 0)
+        return false;
+
+    if (predictor == 2) {
+        out = raw;
+        if (bpc == 8) {
+            for (size_t off = 0; off < out.size(); off += rowBytes) {
+                const size_t end = std::min(rowBytes, out.size() - off);
+                for (size_t i = size_t(colors); i < end; ++i) {
+                    out[off + i] = char(uint8_t(out[off + i]) + uint8_t(out[off + i - size_t(colors)]));
+                }
+            }
+        } else if (bpc == 16) {
+            const size_t stride16 = size_t(colors) * 2;
+            for (size_t off = 0; off < out.size(); off += rowBytes) {
+                const size_t end = std::min(rowBytes, out.size() - off);
+                for (size_t i = stride16; i + 1 < end; i += 2) {
+                    const uint16_t cur = (uint16_t(uint8_t(out[off + i])) << 8) | uint8_t(out[off + i + 1]);
+                    const uint16_t prev =
+                        (uint16_t(uint8_t(out[off + i - stride16])) << 8) | uint8_t(out[off + i - stride16 + 1]);
+                    const uint16_t sum = uint16_t(cur + prev);
+                    out[off + i] = char((sum >> 8) & 0xff);
+                    out[off + i + 1] = char(sum & 0xff);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (predictor < 10 || predictor > 15)
+        return false;
+
+    const size_t bpp = std::max<size_t>(1, (size_t(colors) * size_t(bpc) + 7) / 8);
+    const size_t stride = rowBytes + 1;
+    out.clear();
+    out.reserve((raw.size() / stride + 1) * rowBytes);
+    std::vector<uint8_t> prevRow(rowBytes, 0);
+    std::vector<uint8_t> curRow(rowBytes, 0);
+
+    auto paeth = [](int a, int b, int c) -> uint8_t {
+        const int p = a + b - c;
+        const int pa = std::abs(p - a);
+        const int pb = std::abs(p - b);
+        const int pc = std::abs(p - c);
+        if (pa <= pb && pa <= pc)
+            return uint8_t(a);
+        if (pb <= pc)
+            return uint8_t(b);
+        return uint8_t(c);
+    };
+
+    for (size_t off = 0; off < raw.size(); off += stride) {
+        const uint8_t filter = static_cast<uint8_t>(raw[off]);
+        const size_t avail = std::min(rowBytes, raw.size() - off - 1);
+        for (size_t i = 0; i < avail; ++i) {
+            const uint8_t x = static_cast<uint8_t>(raw[off + 1 + i]);
+            const uint8_t left = i >= bpp ? curRow[i - bpp] : 0;
+            const uint8_t up = prevRow[i];
+            const uint8_t upLeft = i >= bpp ? prevRow[i - bpp] : 0;
+            uint8_t decoded = x;
+            switch (filter) {
+            case 1:
+                decoded = uint8_t(x + left);
+                break;
+            case 2:
+                decoded = uint8_t(x + up);
+                break;
+            case 3:
+                decoded = uint8_t(x + ((int(left) + int(up)) >> 1));
+                break;
+            case 4:
+                decoded = uint8_t(x + paeth(left, up, upLeft));
+                break;
+            default:
+                break;
+            }
+            curRow[i] = decoded;
+        }
+        out.append(reinterpret_cast<const char*>(curRow.data()), avail);
+        std::fill(curRow.begin() + std::ptrdiff_t(avail), curRow.end(), 0);
+        prevRow.swap(curRow);
+    }
+    return true;
+}
+
 bool parseIntToken(const std::string& tok, int& out)
 {
-    if (tok.empty())
+    size_t pos = 0;
+    const std::string t = readToken(tok, pos);
+    if (t.empty() || !readToken(tok, pos).empty())
         return false;
     try {
         size_t idx = 0;
-        const int v = std::stoi(tok, &idx);
-        if (idx == 0)
+        const int v = std::stoi(t, &idx);
+        if (idx != t.size())
             return false;
         out = v;
         return true;
@@ -263,12 +383,14 @@ bool parseIntToken(const std::string& tok, int& out)
 
 bool parseSizeToken(const std::string& tok, size_t& out)
 {
-    if (tok.empty() || tok[0] == '-')
+    size_t pos = 0;
+    const std::string t = readToken(tok, pos);
+    if (t.empty() || t[0] == '-' || !readToken(tok, pos).empty())
         return false;
     try {
         size_t idx = 0;
-        const unsigned long long v = std::stoull(tok, &idx);
-        if (idx == 0)
+        const unsigned long long v = std::stoull(t, &idx);
+        if (idx != t.size())
             return false;
         out = size_t(v);
         return true;
@@ -359,18 +481,21 @@ public:
     bool parseXRef()
     {
         // Find `startxref` near the end of the file.
-        const size_t searchFrom = m_bytes.size() > 4096 ? m_bytes.size() - 4096 : 0;
-        const size_t sxref = m_bytes.rfind("startxref", m_bytes.size());
-        if (sxref == std::string::npos || sxref < searchFrom)
+        const size_t searchFrom = m_bytes.size() > 65536 ? m_bytes.size() - 65536 : 0;
+        size_t sxref = m_bytes.rfind("startxref", m_bytes.size());
+        if (sxref != std::string::npos && sxref < searchFrom) {
+            const size_t fallback = m_bytes.rfind("startxref");
+            if (fallback == std::string::npos)
+                return false;
+            sxref = fallback;
+        }
+        if (sxref == std::string::npos)
             return false;
         size_t pos = sxref + 9;
         const std::string offTok = readToken(m_bytes, pos);
         size_t xrefOffset = 0;
-        try {
-            xrefOffset = std::stoull(offTok);
-        } catch (...) {
+        if (!parseSizeToken(offTok, xrefOffset))
             return false;
-        }
         return parseXRefAt(xrefOffset, true);
     }
 
@@ -406,6 +531,7 @@ public:
     }
 
     bool usesXRefStream() const { return m_usesXRefStream; }
+    bool isEncrypted() const { return m_encrypted; }
     int rootObj() const { return m_rootObj; }
     int maxObjNum() const { return m_maxObjNum; }
     size_t lastXRefOffset() const { return m_lastXRefOffset; }
@@ -424,7 +550,8 @@ public:
         int pagesObj = 0;
         if (!parseRef(pagesIt->second, pagesObj))
             return pages;
-        collectPagesRecursive(pagesObj, pages);
+        std::set<int> visited;
+        collectPagesRecursive(pagesObj, pages, visited);
         return pages;
     }
 
@@ -445,6 +572,130 @@ public:
     }
 
 private:
+    bool resolveInt(const std::string& val, int& out, int depth = 0)
+    {
+        int refObj = 0;
+        if (parseRef(val, refObj)) {
+            if (depth >= 4)
+                return false;
+            return resolveInt(objectBody(refObj), out, depth + 1);
+        }
+        return parseIntToken(val, out);
+    }
+
+    std::map<std::string, std::string> resolveDict(const std::string& val, int depth = 0)
+    {
+        int refObj = 0;
+        if (parseRef(val, refObj)) {
+            if (depth >= 4)
+                return {};
+            return objectDict(refObj);
+        }
+        return parseDict(val, 0);
+    }
+
+    bool readStreamData(size_t dictPos, const std::map<std::string, std::string>& dict, std::string& out)
+    {
+        size_t afterDict = skipWsAndComments(m_bytes, dictPos);
+        skipValue(m_bytes, afterDict);
+        const size_t streamKw = skipWsAndComments(m_bytes, afterDict);
+        if (m_bytes.compare(streamKw, 6, "stream") != 0)
+            return false;
+        size_t dataStart = streamKw + 6;
+        if (dataStart + 1 < m_bytes.size() && m_bytes[dataStart] == '\r' && m_bytes[dataStart + 1] == '\n')
+            dataStart += 2;
+        else if (dataStart < m_bytes.size() && (m_bytes[dataStart] == '\n' || m_bytes[dataStart] == '\r'))
+            ++dataStart;
+
+        int length = 0;
+        const auto lenIt = dict.find("Length");
+        if (lenIt == dict.end() || !resolveInt(lenIt->second, length) || length < 0
+            || size_t(length) > m_bytes.size() - dataStart) {
+            return false;
+        }
+
+        std::vector<std::string> filters;
+        if (const auto filterIt = dict.find("Filter"); filterIt != dict.end()) {
+            const std::string single = extractName(filterIt->second);
+            if (!single.empty()) {
+                filters.push_back(single);
+            } else {
+                size_t p = skipWsAndComments(filterIt->second, 0);
+                if (readToken(filterIt->second, p) == "[") {
+                    while (p < filterIt->second.size()) {
+                        p = skipWsAndComments(filterIt->second, p);
+                        if (p >= filterIt->second.size() || filterIt->second[p] == ']')
+                            break;
+                        if (filterIt->second[p] == '/') {
+                            const size_t start = p;
+                            skipValue(filterIt->second, p);
+                            const std::string n = extractName(filterIt->second.substr(start, p - start));
+                            if (!n.empty())
+                                filters.push_back(n);
+                        } else {
+                            const size_t before = p;
+                            skipValue(filterIt->second, p);
+                            if (p == before)
+                                ++p;
+                        }
+                    }
+                }
+            }
+        }
+
+        std::string raw;
+        if (filters.empty()) {
+            raw.assign(m_bytes.data() + dataStart, size_t(length));
+        } else if (filters.size() == 1 && filters[0] == "FlateDecode") {
+            if (!flateDecompress(reinterpret_cast<const uint8_t*>(m_bytes.data() + dataStart), size_t(length), raw))
+                return false;
+        } else {
+            return false;
+        }
+
+        std::map<std::string, std::string> parms;
+        if (const auto dpIt = dict.find("DecodeParms"); dpIt != dict.end()) {
+            size_t dpPos = skipWsAndComments(dpIt->second, 0);
+            if (dpPos < dpIt->second.size() && dpIt->second[dpPos] == '[') {
+                ++dpPos;
+                while (dpPos < dpIt->second.size()) {
+                    dpPos = skipWsAndComments(dpIt->second, dpPos);
+                    if (dpPos >= dpIt->second.size() || dpIt->second[dpPos] == ']')
+                        break;
+                    const size_t start = dpPos;
+                    skipValue(dpIt->second, dpPos);
+                    const std::string elem = dpIt->second.substr(start, dpPos - start);
+                    auto candidate = resolveDict(elem);
+                    if (!candidate.empty()) {
+                        parms = std::move(candidate);
+                        break;
+                    }
+                }
+            } else {
+                parms = resolveDict(dpIt->second);
+            }
+        }
+
+        int predictor = 1;
+        if (auto it = parms.find("Predictor"); it != parms.end())
+            resolveInt(it->second, predictor);
+        if (predictor > 1) {
+            int columns = 1;
+            int colors = 1;
+            int bpc = 8;
+            if (auto it = parms.find("Columns"); it != parms.end())
+                resolveInt(it->second, columns);
+            if (auto it = parms.find("Colors"); it != parms.end())
+                resolveInt(it->second, colors);
+            if (auto it = parms.find("BitsPerComponent"); it != parms.end())
+                resolveInt(it->second, bpc);
+            return decodePredictor(raw, predictor, columns, colors, bpc, out);
+        }
+
+        out = std::move(raw);
+        return true;
+    }
+
     bool parseXRefAt(size_t offset, bool isLatest)
     {
         if (offset >= m_bytes.size() || !m_visitedXRefs.insert(offset).second)
@@ -454,6 +705,7 @@ private:
         size_t pos = skipWsAndComments(m_bytes, offset);
         if (m_bytes.compare(pos, 4, "xref") == 0) {
             pos += 4;
+            std::vector<std::pair<int, int>> localFree;
             while (pos < m_bytes.size()) {
                 pos = skipWsAndComments(m_bytes, pos);
                 if (m_bytes.compare(pos, 7, "trailer") == 0) {
@@ -478,20 +730,33 @@ private:
                         return false;
                     const int objNum = startObj + i;
                     m_maxObjNum = std::max(m_maxObjNum, objNum);
-                    if (kind == "n" && m_xref.find(objNum) == m_xref.end()) {
-                        m_xref[objNum] = {1, off, gen};
-                    }
+                    if (kind == "n")
+                        m_xref.try_emplace(objNum, XRefEntry {1, off, gen});
+                    else if (kind == "f")
+                        localFree.emplace_back(objNum, gen);
                 }
             }
             const auto trailer = parseDict(m_bytes, pos);
-            if (isLatest) {
+            if (isLatest || m_rootObj <= 0) {
                 if (auto it = trailer.find("Root"); it != trailer.end())
                     parseRef(it->second, m_rootObj);
+            }
+            if (isLatest) {
                 if (auto it = trailer.find("Info"); it != trailer.end())
                     m_trailerInfo = it->second;
                 if (auto it = trailer.find("ID"); it != trailer.end())
                     m_trailerId = it->second;
+                if (trailer.find("Encrypt") != trailer.end())
+                    m_encrypted = true;
             }
+            // In hybrid-reference PDFs, objects in XRefStm are marked 'f' in the same revision's xref table.
+            if (auto it = trailer.find("XRefStm"); it != trailer.end()) {
+                size_t xstmOffset = 0;
+                if (parseSizeToken(it->second, xstmOffset))
+                    parseXRefAt(xstmOffset, false);
+            }
+            for (const auto& [objNum, gen] : localFree)
+                m_xref.try_emplace(objNum, XRefEntry {0, 0, gen});
             if (auto it = trailer.find("Prev"); it != trailer.end()) {
                 size_t prevOffset = 0;
                 if (parseSizeToken(it->second, prevOffset))
@@ -509,36 +774,21 @@ private:
             return false;
         const size_t dictPos = skipWsAndComments(m_bytes, pos);
         const auto dict = parseDict(m_bytes, dictPos);
-        if (isLatest) {
+        if (isLatest || m_rootObj <= 0) {
             if (auto it = dict.find("Root"); it != dict.end())
                 parseRef(it->second, m_rootObj);
+        }
+        if (isLatest) {
             if (auto it = dict.find("Info"); it != dict.end())
                 m_trailerInfo = it->second;
             if (auto it = dict.find("ID"); it != dict.end())
                 m_trailerId = it->second;
+            if (dict.find("Encrypt") != dict.end())
+                m_encrypted = true;
         }
-        // Find stream data
-        const size_t streamKw = m_bytes.find("stream", dictPos);
-        if (streamKw == std::string::npos)
-            return false;
-        size_t dataStart = streamKw + 6;
-        if (dataStart < m_bytes.size() && m_bytes[dataStart] == '\r')
-            ++dataStart;
-        if (dataStart < m_bytes.size() && m_bytes[dataStart] == '\n')
-            ++dataStart;
-        int length = 0;
-        if (auto it = dict.find("Length"); it == dict.end() || !parseIntToken(it->second, length) || length < 0)
-            return false;
-        if (size_t(length) > m_bytes.size() - dataStart)
-            return false;
         std::string raw;
-        const auto filterIt = dict.find("Filter");
-        if (filterIt != dict.end() && filterIt->second.find("FlateDecode") != std::string::npos) {
-            if (!flateDecompress(reinterpret_cast<const uint8_t*>(m_bytes.data() + dataStart), size_t(length), raw))
-                return false;
-        } else {
-            raw.assign(m_bytes.data() + dataStart, size_t(length));
-        }
+        if (!readStreamData(dictPos, dict, raw))
+            return false;
 
         const auto wIt = dict.find("W");
         if (wIt == dict.end())
@@ -552,7 +802,7 @@ private:
 
         int sizeVal = 0;
         if (auto it = dict.find("Size"); it != dict.end()) {
-            if (!parseIntToken(it->second, sizeVal) || sizeVal < 0)
+            if (!resolveInt(it->second, sizeVal) || sizeVal < 0)
                 return false;
         }
         std::vector<int> indexArr;
@@ -581,9 +831,7 @@ private:
                 cursor += size_t(entrySize);
                 const int objNum = startObj + i;
                 m_maxObjNum = std::max(m_maxObjNum, objNum);
-                if (type != 0 && m_xref.find(objNum) == m_xref.end()) {
-                    m_xref[objNum] = {type, f1, f2};
-                }
+                m_xref.try_emplace(objNum, XRefEntry {type, f1, f2});
             }
         }
         if (auto it = dict.find("Prev"); it != dict.end()) {
@@ -608,29 +856,17 @@ private:
                 return {};
             const size_t dictPos = skipWsAndComments(m_bytes, pos);
             const auto dict = parseDict(m_bytes, dictPos);
-            const size_t streamKw = m_bytes.find("stream", dictPos);
-            if (streamKw == std::string::npos)
-                return {};
-            size_t dataStart = streamKw + 6;
-            if (dataStart < m_bytes.size() && m_bytes[dataStart] == '\r')
-                ++dataStart;
-            if (dataStart < m_bytes.size() && m_bytes[dataStart] == '\n')
-                ++dataStart;
-            int length = 0;
             int first = 0;
             int n = 0;
-            const auto lenIt = dict.find("Length");
             const auto firstIt = dict.find("First");
             const auto nIt = dict.find("N");
-            if (lenIt == dict.end() || firstIt == dict.end() || nIt == dict.end()
-                || !parseIntToken(lenIt->second, length) || length < 0
-                || !parseIntToken(firstIt->second, first) || first < 0
-                || !parseIntToken(nIt->second, n) || n < 0
-                || size_t(length) > m_bytes.size() - dataStart) {
+            if (firstIt == dict.end() || nIt == dict.end()
+                || !resolveInt(firstIt->second, first) || first < 0
+                || !resolveInt(nIt->second, n) || n < 0) {
                 return {};
             }
             std::string raw;
-            if (!flateDecompress(reinterpret_cast<const uint8_t*>(m_bytes.data() + dataStart), size_t(length), raw))
+            if (!readStreamData(dictPos, dict, raw))
                 return {};
             ObjStmData parsed;
             parsed.data = std::move(raw);
@@ -655,20 +891,33 @@ private:
         return stm.data.substr(start, pos - start);
     }
 
-    void collectPagesRecursive(int nodeObj, std::vector<int>& pages)
+    void collectPagesRecursive(int nodeObj, std::vector<int>& pages, std::set<int>& visited)
     {
+        if (nodeObj <= 0 || !visited.insert(nodeObj).second)
+            return;
         const auto dict = objectDict(nodeObj);
+        if (dict.empty())
+            return;
         const auto typeIt = dict.find("Type");
-        if (typeIt != dict.end() && typeIt->second.find("/Page") != std::string::npos
-            && typeIt->second.find("/Pages") == std::string::npos) {
+        const std::string typeName = typeIt != dict.end() ? extractName(typeIt->second) : std::string {};
+        if (typeName == "Page") {
             pages.push_back(nodeObj);
             return;
         }
         const auto kidsIt = dict.find("Kids");
-        if (kidsIt == dict.end())
+        if (kidsIt == dict.end()) {
+            if (typeName.empty() && dict.count("Parent"))
+                pages.push_back(nodeObj);
             return;
-        for (const int kid : parseRefArray(kidsIt->second))
-            collectPagesRecursive(kid, pages);
+        }
+        std::vector<int> kids;
+        int kidsObj = 0;
+        if (parseRef(kidsIt->second, kidsObj))
+            kids = parseRefArray(objectBody(kidsObj));
+        else
+            kids = parseRefArray(kidsIt->second);
+        for (const int kid : kids)
+            collectPagesRecursive(kid, pages, visited);
     }
 
     struct ObjStmData
@@ -682,6 +931,7 @@ private:
     std::unordered_map<int, ObjStmData> m_objStmCache;
     std::set<size_t> m_visitedXRefs;
     bool m_usesXRefStream = false;
+    bool m_encrypted = false;
     int m_rootObj = 0;
     int m_maxObjNum = 0;
     size_t m_lastXRefOffset = 0;
@@ -889,8 +1139,10 @@ bool PdfWriter::saveBytes(const std::string& bytes, const std::string& destPath,
 
     const std::vector<int> pageObjs = reader.collectPages();
     if (pageObjs.empty()) {
-        if (errorMessage)
-            *errorMessage = "No pages found in PDF.";
+        if (errorMessage) {
+            *errorMessage = reader.isEncrypted() ? "Saving encrypted PDFs is not supported."
+                                                 : "No pages found in PDF.";
+        }
         return false;
     }
 

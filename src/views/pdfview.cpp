@@ -98,10 +98,36 @@ static size_t caretAt(const pdf::PageText& text, ui::PointF point)
     return point.x > box.x() + box.width() / 2 ? best + 1 : best;
 }
 
+// Whether `point` falls on a line of text, bridging the small gaps between
+// letters and words (and uneven letter heights) so the I-beam does not flicker
+// while gliding along a line, without spanning column gutters or line breaks.
 static bool onCharacter(const pdf::PageText& text, ui::PointF point)
 {
-    return std::any_of(text.characters.begin(), text.characters.end(),
-                       [point](const pdf::Character& character) { return toRect(character.box).contains(point); });
+    bool hasLine = false;
+    ui::RectF line {};
+    for (const pdf::Character& character : text.characters) {
+        const base::RectF& box = character.box;
+        if (box.isEmpty())
+            continue;
+        const ui::RectF rect = toRect(box);
+        if (hasLine) {
+            const double overlap = std::min(line.bottom(), rect.bottom()) - std::max(line.y, rect.y);
+            const double gapLimit = std::max(line.height, rect.height);
+            if (overlap > 0.5 * std::min(line.height, rect.height) && rect.x >= line.x - 1
+                && rect.x <= line.right() + gapLimit) {
+                const double left = std::min(line.x, rect.x);
+                const double top = std::min(line.y, rect.y);
+                line = {left, top, std::max(line.right(), rect.right()) - left,
+                        std::max(line.bottom(), rect.bottom()) - top};
+                continue;
+            }
+            if (line.contains(point))
+                return true;
+        }
+        line = rect;
+        hasLine = true;
+    }
+    return hasLine && line.contains(point);
 }
 
 // The word, or run of spaces, around a character, by the word breaks text

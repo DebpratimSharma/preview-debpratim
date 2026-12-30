@@ -1023,7 +1023,7 @@ void PreviewWindow::promptSaveBeforeClose()
 
             auto* msg = m_body->addChild<ui::Label>(tr("If you don't save, your changes will be lost."));
             msg->setFontSize(13);
-            msg->setColor(ui::ColorId::DisabledText);
+            msg->setColor(ui::ColorId::AlertText);
             msg->setWrap(true);
             ui::LayoutHints msgHints {.fillWidth = true};
             msgHints.margins.top = 8;
